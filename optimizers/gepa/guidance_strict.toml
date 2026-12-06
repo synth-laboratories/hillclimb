@@ -1,0 +1,16 @@
+schema_version = "hillclimb.gepa.guidance.v1"
+
+[reflective_proposer]
+summary = "Repair one recurring classification error using the supplied training traces."
+guidelines = [
+  "Identify the intent boundary responsible for the error and the evidence that distinguishes the two intents.",
+  "Check the proposed rule against one passing case in the supplied traces when available.",
+  "Return a self-contained instruction using the contracted intervention format.",
+]
+
+[system_aware_merger]
+summary = "Merge complementary intent distinctions demonstrated by the two candidate policies."
+guidelines = [
+  "Retain each distinction that improves a different observed intent.",
+  "Use a single decision rule wherever the parent instructions agree.",
+]

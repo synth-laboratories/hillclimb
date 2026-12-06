@@ -1,0 +1,9 @@
+{
+  "schema": "hillclimb.gepa_projection.v1",
+  "panels": [
+    { "title": "Validation frontier", "path": "frontier" },
+    { "title": "Validation instance coverage", "path": "instance_coverage" },
+    { "title": "Minibatch fix and break", "path": "decisions" },
+    { "title": "Held-out scores", "path": "final_scores" }
+  ]
+}

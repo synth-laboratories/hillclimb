@@ -1,0 +1,200 @@
+{
+ "config": {
+  "final_test": [
+   "final-0"
+  ],
+  "iterations": 2,
+  "minibatch": 2,
+  "options": null,
+  "seed": 2026,
+  "seed_policy": "seed",
+  "train": [
+   "train-0",
+   "train-1",
+   "train-2",
+   "train-3",
+   "train-4"
+  ],
+  "validation": [
+   "validation-0",
+   "validation-1",
+   "validation-2"
+  ]
+ },
+ "final_scores": [],
+ "frontier": {
+  "points": [
+   {
+    "cost_micros": 0,
+    "policy": "seed",
+    "scores": [
+     1.0,
+     0.0,
+     0.0
+    ],
+    "tokens": 3
+   },
+   {
+    "cost_micros": 0,
+    "policy": "child-1",
+    "scores": [
+     0.0,
+     1.0,
+     1.0
+    ],
+    "tokens": 3
+   }
+  ],
+  "rows": 3,
+  "strict_parity": true
+ },
+ "generation": {
+  "child": null,
+  "child_minibatch_sum": 0.0,
+  "confirmation_scores": [],
+  "deltas": [],
+  "evidence": [
+   {
+    "cost": {
+     "known": 0
+    },
+    "request": {
+     "origin": "fresh",
+     "policy_id": "child-1",
+     "seed": 2026,
+     "split": "train_reflect",
+     "task_id": "train-4"
+    },
+    "rollout_id": "child-1-TrainReflect-train-4",
+    "score": 0.5,
+    "tokens": 1,
+    "trace": {
+     "feedback": "f",
+     "generated_outputs": "a",
+     "inputs": "q"
+    }
+   },
+   {
+    "cost": {
+     "known": 0
+    },
+    "request": {
+     "origin": "fresh",
+     "policy_id": "child-1",
+     "seed": 2026,
+     "split": "train_reflect",
+     "task_id": "train-0"
+    },
+    "rollout_id": "child-1-TrainReflect-train-0",
+    "score": 0.5,
+    "tokens": 1,
+    "trace": {
+     "feedback": "f",
+     "generated_outputs": "a",
+     "inputs": "q"
+    }
+   }
+  ],
+  "lever": "stage2_system",
+  "merge_partner": null,
+  "minibatch": [
+   "train-4",
+   "train-0"
+  ],
+  "parent": "child-1",
+  "parent_scores": [
+   0.5,
+   0.5
+  ]
+ },
+ "history": [
+  {
+   "child": "child-1",
+   "decision": "frontier_accepted",
+   "deltas": [
+    "Fix",
+    "Fix"
+   ],
+   "lever": "stage2_system",
+   "merge_partner": null,
+   "minibatch": [
+    "train-2",
+    "train-3"
+   ],
+   "parent": "seed",
+   "validation": {
+    "child_frontier_coverage": 2,
+    "child_mean": 0.6666666666666666,
+    "delta": 0.3333333333333333,
+    "examples": 3,
+    "parent_mean": 0.3333333333333333
+   }
+  }
+ ],
+ "known_train_scores": {
+  "child-1": {
+   "train-0": 0.5,
+   "train-2": 0.5,
+   "train-3": 0.5,
+   "train-4": 0.5
+  },
+  "seed": {
+   "train-2": 0.0,
+   "train-3": 0.0
+  }
+ },
+ "lever_cursors": {
+  "child-1": 1,
+  "seed": 1
+ },
+ "locked": [],
+ "merges_attempted": [],
+ "options": {
+  "auto_merge": true,
+  "confirm_full_train": false,
+  "fresh_training_reviews": false,
+  "guidance": {
+   "reflective_proposer": {
+    "guidelines": [
+     "Read the inputs carefully to identify the input structure and infer a precise description of the task.",
+     "Read all assistant responses and corresponding feedback. Identify all niche and domain-specific factual conventions, boundary distinctions, or conflict-precedence rules implied by the feedback and state them explicitly in the instruction, as feedback will not be available on unseen inputs.",
+     "If the current instruction already uses a generalizable strategy or working rules on passing inputs, preserve them so existing strengths do not regress.",
+     "Keep the instruction concise and generalizable: write clear conceptual decision criteria rather than quoting literal training inputs."
+    ],
+    "summary": "Write an improved instruction for the target lever using the current instruction and minibatch feedback."
+   },
+   "schema_version": "hillclimb.gepa.guidance.v1",
+   "system_aware_merger": {
+    "guidelines": [
+     "Combine and preserve all domain-specific conventions, generalizable strategies, and boundary distinctions demonstrated by both parent instructions.",
+     "Resolve any conflicting rules using the minibatch feedback while keeping the merged instruction concise and non-redundant."
+    ],
+    "summary": "Synthesize one replacement instruction that unites two complementary frontier specialists on the shared lever."
+   }
+  },
+  "harness_levers": [],
+  "max_proposals": null,
+  "max_reflection_records": 8,
+  "max_search_rollouts": null,
+  "merge_every": null,
+  "minibatch_early_stop": true,
+  "mode": "adaptive",
+  "paired_final": false,
+  "prompt_lever": "stage2_system",
+  "prompt_levers": [],
+  "reflector": "direct_reflector",
+  "source_file": null,
+  "usage_tiebreak": false
+ },
+ "phase": "propose",
+ "proposals_completed": 1,
+ "sampler": {
+  "adaptive": 10372713005361030311
+ },
+ "search_rollouts": 12,
+ "seed_diversity_branches": 0,
+ "seed_final_scores": [],
+ "seed_validation_score": 0.3333333333333333,
+ "selected": null,
+ "stop_reason": null
+}

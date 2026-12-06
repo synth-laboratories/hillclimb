@@ -1,0 +1,17 @@
+schema_version = "hillclimb.gepa.guidance.v1"
+
+[reflective_proposer]
+summary = "Write an improved instruction for the target lever using the current instruction and minibatch feedback."
+guidelines = [
+  "Read the inputs carefully to identify the input structure and infer a precise description of the task.",
+  "Read all assistant responses and corresponding feedback. Identify all niche and domain-specific factual conventions, boundary distinctions, or conflict-precedence rules implied by the feedback and state them explicitly in the instruction, as feedback will not be available on unseen inputs.",
+  "If the current instruction already uses a generalizable strategy or working rules on passing inputs, preserve them so existing strengths do not regress.",
+  "Keep the instruction concise and generalizable: write clear conceptual decision criteria rather than quoting literal training inputs.",
+]
+
+[system_aware_merger]
+summary = "Synthesize one replacement instruction that unites two complementary frontier specialists on the shared lever."
+guidelines = [
+  "Combine and preserve all domain-specific conventions, generalizable strategies, and boundary distinctions demonstrated by both parent instructions.",
+  "Resolve any conflicting rules using the minibatch feedback while keeping the merged instruction concise and non-redundant.",
+]
