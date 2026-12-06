@@ -102,6 +102,8 @@ def verify(
     manifest = json.loads(raw)
     from release_set import MANIFEST, verify_set
     if manifest.get("schema") == MANIFEST:
+        require(tuple(map(int, version.split(".dev")[0].split("."))) >= (0, 2, 0),
+                "legacy versions require their original publication schema")
         return verify_set(assets, manifest, tag, channel, version, check_git, check_destination)
     require(tuple(map(int, version.split(".dev")[0].split("."))) < (0, 2, 0),
             "v0.2.0 and later require a release set")
