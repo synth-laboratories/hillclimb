@@ -28,12 +28,12 @@ def describe(ob, phase, previous, forecast):
         sentences.append(f"Scoring the starting policy. Validation is {scored}/{ob['validation_rows']} complete.")
     elif phase == "GEPA search":
         step = ob["phase"].replace("_", " ")
-        sentences.append(f"GEPA is at {step} with {ob['rounds']}/{ob['max_rounds']} rounds complete.")
+        sentences.append(f"GEPA is at {step} with {ob['steps']} steps complete.")
         if ob["recent_decision"] and (
-            previous is None or ob["rounds"] != previous["rounds"]
+            previous is None or ob["steps"] != previous["steps"]
         ):
             decision = ob["recent_decision"].replace("_", " ")
-            sentences.append(f"Round {ob['rounds']} ended with {decision}.")
+            sentences.append(f"Step {ob['steps']} ended with {decision}.")
         if ob["champion_correct"] is not None:
             best, total = ob["champion_correct"], ob["validation_rows"]
             seed = ob["seed_correct"]
@@ -82,7 +82,7 @@ def watcher(interval_seconds: int) -> Consumer:
             if ob["status"] != "running" or elapsed < interval_seconds * 1000:
                 return state, None
         text = describe(ob, phase, previous, state.get("forecast"))
-        return {**state, "last_ms": ob["clock_ms"], "reported": {"rounds": ob["rounds"]}, "phase": phase}, {
+        return {**state, "last_ms": ob["clock_ms"], "reported": {"steps": ob["steps"]}, "phase": phase}, {
             "text": text, "campaign": ob["campaign"], "phase": phase,
             "status": ob["status"], "observed_at_ms": ob["observed_at_ms"],
         }

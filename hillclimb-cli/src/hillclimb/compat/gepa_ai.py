@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Protocol, runtime_checkable
@@ -10,7 +11,8 @@ from typing import Any, Optional, Protocol, runtime_checkable
 import httpx
 
 from ..client import HillclimbError
-from ..config_toml import OptimizerConfig, WriteMaskConfig
+from ..config_toml import OptimizerConfig, WriteMaskConfig, load_optimizer_toml
+from ..removed_knobs import ROUND_KEYS, ROUNDS_REMOVED_MESSAGE
 from ..sdk import OptimizationResult
 from ..sdk import optimize as sdk_optimize
 
@@ -46,7 +48,7 @@ class GepaResult:
     candidates: tuple[dict[str, str], ...]
     val_aggregate_scores: tuple[float, ...]
     best_idx: int
-    spent_usd: float
+    spent_usd: Optional[float]
     total_metric_calls: int
     run_id: str
     stop_reason: str
@@ -69,68 +71,83 @@ def _extract_feedback(output: Any, trajectory: Any = None) -> str:
 
 
 def _build_target_url_evaluator(
-    target_url: str, *, seed_candidate: Mapping[str, str], timeout: float = 30.0
-) -> Callable[[Mapping[str, str], Any], tuple[float, str]]:
+    target_url: str,
+    *,
+    seed_candidate: Mapping[str, str],
+    timeout: float = 30.0,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    stack: Optional[ExitStack] = None,
+) -> Callable[[Mapping[str, str], Any], Any]:
+    del seed_candidate
     base = target_url.rstrip("/")
+    client = httpx.Client(base_url=base, timeout=timeout, trust_env=False)
+    if stack is not None:
+        stack.callback(client.close)
 
-    def evaluate(candidate: Mapping[str, str], row: Any) -> tuple[float, str]:
+    policy_cfg: dict[str, str] = {}
+    if provider:
+        policy_cfg["provider"] = provider
+    if model:
+        policy_cfg["model"] = model
+
+    def evaluate(candidate: Mapping[str, str], row: Any) -> Any:
         task_id = str(row["task_id"]) if isinstance(row, Mapping) and "task_id" in row else str(row)
         task_payload = dict(row) if isinstance(row, Mapping) else {"row_id": task_id}
+        components: dict[str, object] = {"prompt_fields": dict(candidate)}
+        if policy_cfg:
+            components["config"] = {"policy": dict(policy_cfg)}
         revision_body = {
             "schema_version": "synth.policy-revision.v1",
             "namespace": "gepa_compat",
             "name": "hillclimb",
             "harness": "prompt_program",
-            "components": {
-                "prompt_fields": dict(candidate),
-                "config": {"policy": {"provider": "openai", "model": "gpt-6-luna"}},
-            },
+            "components": components,
         }
-        with httpx.Client(base_url=base, timeout=timeout, trust_env=False) as client:
-            pub = client.post("/policy-revisions", json=revision_body)
-            pub.raise_for_status()
-            revision_id = pub.json()["policy_revision_id"]
-            prep = client.post(
-                f"/policy-revisions/{revision_id}/prepare",
-                json={
-                    "operation_id": f"compat-{revision_id}",
-                    "profile": "next_rollout_update.v1",
-                    "timeout_s": int(timeout),
-                },
-            )
-            prep.raise_for_status()
-            roll = client.post(
-                "/rollout",
-                json={
-                    "policy_revision_id": revision_id,
-                    "seed": 0,
-                    "task_id": task_id,
-                    "task": task_payload,
-                    "submission_mode": "sync",
-                },
-            )
-            roll.raise_for_status()
-            rollout_id = roll.json()["rollout_id"]
-            rew = client.get(f"/rollouts/{rollout_id}/reward")
-            rew.raise_for_status()
-            rew_payload = rew.json()
-            score = float(rew_payload["reward"])
-            cost_micros = int(rew_payload.get("cost_micros") or 0)
-            tokens = int(rew_payload.get("tokens") or 0)
-            tr = client.get(f"/rollouts/{rollout_id}/trace")
-            feedback = ""
-            if tr.is_success:
-                events = tr.json().get("events") or []
-                if events:
-                    feedback = str(events[-1].get("payload", {}))
-            if cost_micros or tokens:
-                return {
-                    "score": score,
-                    "feedback": feedback,
-                    "cost_micros": cost_micros,
-                    "tokens": tokens,
-                }
-            return score, feedback
+        pub = client.post("/policy-revisions", json=revision_body)
+        pub.raise_for_status()
+        revision_id = pub.json()["policy_revision_id"]
+        prep = client.post(
+            f"/policy-revisions/{revision_id}/prepare",
+            json={
+                "operation_id": f"compat-{revision_id}",
+                "profile": "next_rollout_update.v1",
+                "timeout_s": int(timeout),
+            },
+        )
+        prep.raise_for_status()
+        roll = client.post(
+            "/rollout",
+            json={
+                "policy_revision_id": revision_id,
+                "seed": 0,
+                "task_id": task_id,
+                "task": task_payload,
+                "submission_mode": "sync",
+            },
+        )
+        roll.raise_for_status()
+        rollout_id = roll.json()["rollout_id"]
+        rew = client.get(f"/rollouts/{rollout_id}/reward")
+        rew.raise_for_status()
+        rew_payload = rew.json()
+        score = float(rew_payload["reward"])
+        raw_cost = rew_payload.get("cost_micros")
+        raw_tokens = rew_payload.get("tokens")
+        tr = client.get(f"/rollouts/{rollout_id}/trace")
+        feedback = ""
+        if tr.is_success:
+            events = tr.json().get("events") or []
+            if events:
+                feedback = str(events[-1].get("payload", {}))
+        if raw_cost is not None or raw_tokens is not None:
+            result: dict[str, object] = {"score": score, "feedback": feedback}
+            if raw_cost is not None:
+                result["cost_micros"] = int(raw_cost)
+            if raw_tokens is not None:
+                result["tokens"] = int(raw_tokens)
+            return result
+        return score, feedback
 
     return evaluate
 
@@ -145,15 +162,19 @@ def optimize(
     evaluator: Optional[Callable[[Any, Any], Any]] = None,
     reflection_lm: Optional[Callable[..., Any] | str] = None,
     max_metric_calls: Optional[int] = None,
-    max_rounds: Optional[int] = None,
-    cap_usd: float = 1.0,
+    algo: Optional[str] = None,
+    cap_usd: Optional[float] = None,
     candidate_selection_strategy: str = "pareto",
-    reflection_minibatch_size: int = 3,
-    seed: int = 0,
+    reflection_minibatch_size: Optional[int] = None,
+    seed: Optional[int] = None,
     config: Optional[OptimizerConfig | Path | str] = None,
     heldout: Optional[Sequence[Any]] = None,
     proposer_url: Optional[str] = None,
+    proposer_provider: Optional[str] = None,
+    proposer_api_key_env: Optional[str] = None,
     proposer_effort: Optional[str] = None,
+    target_provider: Optional[str] = None,
+    target_model: Optional[str] = None,
     daemon: Optional[str] = None,
     directory: Optional[Path | str] = None,
     write_mask: Optional[WriteMaskConfig] = None,
@@ -163,7 +184,22 @@ def optimize(
     **extra_options: Any,
 ) -> GepaResult:
     """Drop-in ``gepa-ai``-compatible ``optimize(...)`` shim routed through Hillclimb."""
-    del task_lm, candidate_selection_strategy, extra_options
+    for key in extra_options:
+        if key in ROUND_KEYS:  # hillclimb-only extension, never part of upstream gepa.optimize
+            raise HillclimbError(f"gepa_ai.optimize({key}=...): {ROUNDS_REMOVED_MESSAGE}")
+    if extra_options:
+        unknown = ", ".join(sorted(extra_options))
+        raise HillclimbError(f"Unsupported gepa_ai.optimize option(s): {unknown}")
+    if candidate_selection_strategy not in {"pareto", "current_best"}:
+        raise HillclimbError(
+            f"Unsupported candidate_selection_strategy {candidate_selection_strategy!r}; "
+            "expected 'pareto' or 'current_best'"
+        )
+    if task_lm is not None:
+        raise HillclimbError(
+            "compat.gepa_ai.optimize does not support standalone `task_lm`; "
+            "pass `adapter`, `evaluator`, or `target_url`"
+        )
     if not isinstance(seed_candidate, Mapping) or not seed_candidate:
         raise HillclimbError("seed_candidate must be a non-empty mapping of component -> text")
     seed_map = {str(k): str(v) for k, v in seed_candidate.items()}
@@ -180,98 +216,136 @@ def optimize(
         effective_train = list(trainset)
         effective_val = list(valset)
 
+    loaded_cfg: Optional[OptimizerConfig] = None
+    if isinstance(config, (Path, str)):
+        loaded_cfg = load_optimizer_toml(config)
+    elif isinstance(config, OptimizerConfig):
+        loaded_cfg = config
+
     custom_proposer: Optional[Callable[..., Any]] = (
         reflection_lm if callable(reflection_lm) else None
     )
     proposer_model = reflection_lm if isinstance(reflection_lm, str) else None
 
-    if adapter is not None:
-        if not callable(getattr(adapter, "evaluate", None)):
-            raise HillclimbError("adapter must implement evaluate(batch, candidate, capture_traces=...)")
+    with ExitStack() as stack:
+        if adapter is not None:
+            if not callable(getattr(adapter, "evaluate", None)):
+                raise HillclimbError(
+                    "adapter must implement evaluate(batch, candidate, capture_traces=...)"
+                )
 
-        def evaluate_row(candidate: Any, row: Any) -> Any:
-            cand_dict = (
-                {next(iter(seed_map)): str(candidate)}
-                if isinstance(candidate, str)
-                else {str(k): str(v) for k, v in candidate.items()}
+            def evaluate_row(candidate: Any, row: Any) -> Any:
+                cand_dict = (
+                    {next(iter(seed_map)): str(candidate)}
+                    if isinstance(candidate, str)
+                    else {str(k): str(v) for k, v in candidate.items()}
+                )
+                batch_result = adapter.evaluate([row], cand_dict, capture_traces=True)
+                scores = list(batch_result.scores)
+                outputs = list(batch_result.outputs)
+                trajectories = getattr(batch_result, "trajectories", None)
+                if not scores:
+                    raise HillclimbError("adapter.evaluate returned empty scores")
+                output = outputs[0] if outputs else None
+                trajectory = trajectories[0] if trajectories else None
+                feedback = _extract_feedback(output, trajectory)
+                if isinstance(output, Mapping) and (
+                    "cost_micros" in output or "tokens" in output
+                ):
+                    payload: dict[str, object] = {"score": float(scores[0]), "feedback": feedback}
+                    if output.get("cost_micros") is not None:
+                        payload["cost_micros"] = int(output["cost_micros"])
+                    if output.get("tokens") is not None:
+                        payload["tokens"] = int(output["tokens"])
+                    return payload
+                return float(scores[0]), feedback
+
+            propose_hook = getattr(adapter, "propose_new_texts", None)
+            if custom_proposer is None and callable(propose_hook):
+                def _adapter_proposer(context: Mapping[str, Any]) -> Mapping[str, str]:
+                    lever = str(context.get("lever") or next(iter(seed_map)))
+                    parent = dict(context.get("parent") or seed_map)
+                    feedback_items = list(context.get("feedback") or ())
+                    reflective_dataset = {
+                        lever: [{"Feedback": fb} for fb in feedback_items]
+                    }
+                    return dict(propose_hook(parent, reflective_dataset, [lever]))
+
+                custom_proposer = _adapter_proposer
+        elif evaluator is not None:
+            evaluate_row = evaluator
+        elif target_url is not None:
+            eff_provider = (
+                target_provider
+                or (loaded_cfg.policy.provider if loaded_cfg is not None else None)
+                or (
+                    loaded_cfg.target.provider
+                    if loaded_cfg is not None and loaded_cfg.target.provider != "default"
+                    else None
+                )
             )
-            batch_result = adapter.evaluate([row], cand_dict, capture_traces=True)
-            scores = list(batch_result.scores)
-            outputs = list(batch_result.outputs)
-            trajectories = getattr(batch_result, "trajectories", None)
-            if not scores:
-                raise HillclimbError("adapter.evaluate returned empty scores")
-            output = outputs[0] if outputs else None
-            trajectory = trajectories[0] if trajectories else None
-            feedback = _extract_feedback(output, trajectory)
-            if isinstance(output, Mapping) and ("cost_micros" in output or "tokens" in output):
-                return {
-                    "score": float(scores[0]),
-                    "feedback": feedback,
-                    "cost_micros": int(output.get("cost_micros") or 0),
-                    "tokens": int(output.get("tokens") or 0),
-                }
-            return float(scores[0]), feedback
+            eff_model = target_model or (loaded_cfg.policy.model if loaded_cfg is not None else None)
+            evaluate_row = _build_target_url_evaluator(
+                target_url,
+                seed_candidate=seed_map,
+                provider=eff_provider,
+                model=eff_model,
+                stack=stack,
+            )
+        else:
+            raise HillclimbError(
+                "compat.gepa_ai.optimize requires `adapter`, `evaluator`, or `target_url`"
+            )
 
-        propose_hook = getattr(adapter, "propose_new_texts", None)
-        if custom_proposer is None and callable(propose_hook):
-            def _adapter_proposer(context: Mapping[str, Any]) -> Mapping[str, str]:
-                lever = str(context.get("lever") or next(iter(seed_map)))
-                parent = dict(context.get("parent") or seed_map)
-                feedback_items = list(context.get("feedback") or ())
-                reflective_dataset = {
-                    lever: [{"Feedback": fb} for fb in feedback_items]
-                }
-                return dict(propose_hook(parent, reflective_dataset, [lever]))
-
-            custom_proposer = _adapter_proposer
-    elif evaluator is not None:
-        evaluate_row = evaluator
-    elif target_url is not None:
-        evaluate_row = _build_target_url_evaluator(
-            target_url, seed_candidate=seed_map
+        effective_minibatch = (
+            max(1, reflection_minibatch_size)
+            if reflection_minibatch_size is not None
+            else (None if loaded_cfg is not None else 3)
         )
-    else:
-        raise HillclimbError(
-            "compat.gepa_ai.optimize requires `adapter`, `evaluator`, or `target_url`"
+        result = sdk_optimize(
+            seed=seed_map,
+            evaluate=evaluate_row,
+            train=effective_train,
+            val=effective_val,
+            heldout=heldout,
+            algo=algo,
+            cap_usd=cap_usd,
+            config=loaded_cfg if loaded_cfg is not None else config,
+            proposer=custom_proposer,
+            proposer_url=proposer_url,
+            proposer_provider=proposer_provider,
+            proposer_api_key_env=proposer_api_key_env,
+            proposer_model=proposer_model,
+            proposer_effort=proposer_effort,
+            daemon=daemon,
+            directory=directory,
+            minibatch=effective_minibatch,
+            max_metric_calls=max_metric_calls,
+            seed_num=seed,
+            write_mask=write_mask,
+            loopback=loopback,
+            on_event=on_event,
         )
-
-    result = sdk_optimize(
-        seed=seed_map,
-        evaluate=evaluate_row,
-        train=effective_train,
-        val=effective_val,
-        heldout=heldout,
-        algo="gepa",
-        cap_usd=cap_usd,
-        config=config,
-        proposer=custom_proposer,
-        proposer_url=proposer_url,
-        proposer_model=proposer_model,
-        proposer_effort=proposer_effort,
-        daemon=daemon,
-        directory=directory,
-        minibatch=max(1, reflection_minibatch_size),
-        max_rounds=max_rounds,
-        max_metric_calls=max_metric_calls,
-        seed_num=seed,
-        write_mask=write_mask,
-        loopback=loopback,
-        on_event=on_event,
-    )
 
     ordered_ids = list(result.val_scores)
-    scores_tuple = tuple(float(result.val_scores[cid]) for cid in ordered_ids)
-    if not scores_tuple:
-        scores_tuple = (result.best_score,)
-    best_idx = (
-        ordered_ids.index(result.champion_policy_id)
-        if result.champion_policy_id in ordered_ids
-        else 0
-    )
-    candidates: list[dict[str, str]] = [dict(seed_map)]
-    if result.best_candidate_map != seed_map:
-        candidates.append(dict(result.best_candidate_map))
+    if ordered_ids:
+        scores_tuple = tuple(float(result.val_scores[cid]) for cid in ordered_ids)
+        candidates = [
+            dict(
+                result.candidate_maps.get(cid)
+                or (result.best_candidate_map if cid == result.champion_policy_id else seed_map)
+            )
+            for cid in ordered_ids
+        ]
+        best_idx = (
+            ordered_ids.index(result.champion_policy_id)
+            if result.champion_policy_id in ordered_ids
+            else 0
+        )
+    else:
+        scores_tuple = (result.best_score,) if result.best_score is not None else ()
+        candidates = [dict(result.best_candidate_map)] if scores_tuple else []
+        best_idx = 0
 
     return GepaResult(
         best_candidate=dict(result.best_candidate_map),

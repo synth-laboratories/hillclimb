@@ -194,7 +194,17 @@ class Operator:
             raise HillclimbError(
                 "Operator profile requires a Responses endpoint over HTTPS or loopback HTTP"
             )
-        token = os.environ.get(profile.get("api_key_env", ""))
+        api_key_env = str(profile.get("api_key_env", "") or "").strip()
+        token = os.environ.get(api_key_env, "").strip() if api_key_env else ""
+        if not token and api_key_env:
+            try:
+                from . import provider_auth
+
+                cred = provider_auth.resolve_key(api_key_env)
+                if cred is not None and cred.key:
+                    token = cred.key
+            except ValueError:
+                token = ""
         if not token:
             raise HillclimbError(
                 "Operator profile credential is unavailable in its configured environment variable"

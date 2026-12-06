@@ -93,12 +93,18 @@ def verify(
     channel: str,
     manifest_sha256: str,
     check_git: bool = False,
+    check_destination: bool = False,
 ) -> dict[str, str]:
     """Verify release manifest, cohort, wheel integrity, and optional git bindings."""
     version = request(tag, channel, manifest_sha256)
     raw = bounded_file(assets / "publish-manifest.json", 16_384)
     require(sha(raw) == manifest_sha256, "publication manifest digest mismatch")
     manifest = json.loads(raw)
+    from release_set import MANIFEST, verify_set
+    if manifest.get("schema") == MANIFEST:
+        return verify_set(assets, manifest, tag, channel, version, check_git, check_destination)
+    require(tuple(map(int, version.split(".dev")[0].split("."))) < (0, 2, 0),
+            "v0.2.0 and later require a release set")
     require(
         set(manifest)
         == {
@@ -227,6 +233,11 @@ def verify(
     return result
 
 
+def verify_registry_files(files, selected):
+    require(len(files) == len(selected) and
+            {f["filename"]: f["digests"]["sha256"] for f in files} == selected, "registry wheel mismatch")
+
+
 def verify_registry(result: dict[str, str]) -> None:
     """Confirm the published PyPI JSON API reports the exact uploaded wheel digest."""
     url = f"https://pypi.org/pypi/{PACKAGE_NAME}/{result['version']}/json"
@@ -235,12 +246,8 @@ def verify_registry(result: dict[str, str]) -> None:
             with urllib.request.urlopen(url, timeout=15) as response:
                 observed = json.loads(response.read(1024 * 1024 + 1))
             files = observed["urls"]
-            require(
-                len(files) == 1
-                and files[0]["filename"] == result["filename"]
-                and files[0]["digests"]["sha256"] == result["wheel_sha256"],
-                "registry wheel mismatch",
-            )
+            selected = result["wheels"] if "wheels" in result else {result["filename"]:result["wheel_sha256"]}
+            verify_registry_files(files, selected)
             require(
                 observed["info"]["name"] == PACKAGE_NAME and observed["info"]["version"] == result["version"],
                 "registry metadata mismatch",
@@ -261,19 +268,20 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--request-only", action="store_true")
     parser.add_argument("--check-git", action="store_true")
+    parser.add_argument("--check-destination", action="store_true", help="Bind the v2 package to its local public commit before tagging.")
     parser.add_argument("--github-output", type=Path)
     parser.add_argument("--registry", action="store_true")
     args = parser.parse_args(argv)
     request(args.tag, args.channel, args.manifest_sha256)
     if args.request_only:
         return
-    result = verify(args.assets, args.tag, args.channel, args.manifest_sha256, args.check_git)
+    result = verify(args.assets, args.tag, args.channel, args.manifest_sha256, args.check_git, args.check_destination)
     if args.registry:
         verify_registry(result)
     if args.github_output:
         with args.github_output.open("a") as stream:
             for key, value in result.items():
-                stream.write(f"{key}={value}\n")
+                stream.write(f"{key}={json.dumps(value, sort_keys=True) if isinstance(value, dict) else value}\n")
     print(json.dumps(result, sort_keys=True))
 
 

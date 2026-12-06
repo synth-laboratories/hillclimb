@@ -1,0 +1,10 @@
+# Platform release sets
+
+The v0.2.0 PyPI inputs are the three qualified platform wheels. Each contains the Python package and a platform-specific native daemon and self-trial helper. The native source identity is the frozen builder commit and the SHA-256 of its binary Git tree listing. The public release commit contains the Python package source and reviewed binary qualification in `release/qualified/<version>.json`. The release workflow verifies these identities separately.
+
+1. Place the exact macOS arm64, manylinux 2.28 arm64 and manylinux 2.28 x86-64 wheels in a fresh directory. Generate the qualification with `scripts/stage_release_set.py --assets DIR --tag v0.2.0 --channel stable qualify --source-repo BUILDER --source-commit SHA --installed-report MAC --installed-report ARM --installed-report X86 --output release/qualified/0.2.0.json`. Review the installed reports before committing the qualification and matching public package source.
+2. Run `python3 scripts/stage_release_set.py --assets DIR --tag v0.2.0 --channel stable stage --release-commit COMMIT`. This writes two sidecars and leaves both repositories and every wheel unchanged.
+3. Run `python3 scripts/verify_publish.py --assets DIR --tag v0.2.0 --channel stable --manifest-sha256 DIGEST --check-destination` using the SHA-256 of `DIR/publish-manifest.json`. This can run before a tag exists. It checks every wheel RECORD and native member, the exact reviewed qualification, and each public package file against the selected commit.
+4. After owner approval, create the public release tag at the selected commit on the release branch and attach the three wheels and both JSON sidecars. The existing protected PyPI workflow requires the manifest digest, enforces tag ancestry, signs each selected wheel, verifies its attestation, uploads the set, and verifies the exact registry filenames, digests, publisher and signatures. Any change to the public release commit requires staging the sidecars again.
+
+The original v1 verifier and single-wheel publication format apply to the v0.1 series.

@@ -76,19 +76,19 @@ def track_forecast(state, event):
     if previous is None or ob != previous:
         recent = [*recent[-63:], ob]
     first = ob if new_campaign else state["first"]
-    round_durations = [] if new_campaign else state["round_durations"]
-    round_anchor = ob["active_ms"] if new_campaign else state["round_anchor"]
+    step_durations = [] if new_campaign else state["step_durations"]
+    step_anchor = ob["active_ms"] if new_campaign else state["step_anchor"]
     if previous and not new_campaign:
         if previous["phase"] == "seed_validation" and ob["phase"] == "parent_minibatch":
-            round_anchor = ob["active_ms"]
-        elif ob["rounds"] > previous["rounds"]:
-            duration = (ob["active_ms"] - round_anchor) / (1000 * (ob["rounds"] - previous["rounds"]))
+            step_anchor = ob["active_ms"]
+        elif ob["steps"] > previous["steps"]:
+            duration = (ob["active_ms"] - step_anchor) / (1000 * (ob["steps"] - previous["steps"]))
             if duration > 0:
-                round_durations = [*round_durations[-7:], duration]
-            round_anchor = ob["active_ms"]
-    round_remaining = None
-    if round_durations:
-        round_remaining = max(0, median(round_durations) - (ob["active_ms"] - round_anchor) / 1000)
+                step_durations = [*step_durations[-7:], duration]
+            step_anchor = ob["active_ms"]
+    step_remaining = None
+    if step_durations:
+        step_remaining = max(0, median(step_durations) - (ob["active_ms"] - step_anchor) / 1000)
     completed = (ob["campaign"] == "seed" and ob["status"] == "completed")
     searching = ob["campaign"] == "gepa" and ob["phase"] not in DONE_SEARCH and ob["status"] != "completed"
     forecasts = {}
@@ -96,23 +96,20 @@ def track_forecast(state, event):
     if ob["status"] == "running":
         forecasts["deadline"] = estimate(max(0, ob["deadline_ms"] - ob["elapsed_ms"]) / 1000, 0, exact=True)
         for name, key, ceiling, used in (
-            ("rounds", "rounds", ob["max_rounds"], ob["rounds"]),
             ("search rollouts", "search_rollouts", ob["max_search_rollouts"], ob["search_rollouts"]),
             ("budget", "spent_micros", ob["cap_micros"], ob["spent_micros"] + ob["reserved_micros"] + ob["in_doubt_micros"]),
             ("rollout requests", "rollout_requests", ob["max_rollout_requests"], ob["rollout_requests"]),
             ("proposer requests", "proposer_requests", ob["max_proposer_requests"], ob["proposer_requests"]),
         ):
-            if ceiling is None or (not searching and name in ("rounds", "search rollouts", "proposer requests")):
+            if ceiling is None or (not searching and name in ("search rollouts", "proposer requests")):
                 continue
-            # A new GEPA round needs room for the parent and child minibatch.
+            # A new GEPA step needs room for the parent and child minibatch.
             remaining = ceiling - used
-            if name == "rounds" and round_remaining is not None and remaining > 0:
-                forecast = estimate(round_remaining + (remaining - 1) * median(round_durations), len(round_durations))
-            elif name == "search rollouts" and 0 <= remaining < ob["next_round_min_rollouts"]:
-                forecast = estimate(round_remaining, len(round_durations)) if round_remaining is not None else None
+            if name == "search rollouts" and 0 <= remaining < ob["next_step_min_rollouts"]:
+                forecast = estimate(step_remaining, len(step_durations)) if step_remaining is not None else None
             else:
                 if name == "search rollouts" and remaining > 0:
-                    remaining -= ob["next_round_min_rollouts"] - 1
+                    remaining -= ob["next_step_min_rollouts"] - 1
                 forecast = counter_forecast(recent, key, remaining)
             if forecast is not None:
                 forecasts[name] = forecast
@@ -141,7 +138,7 @@ def track_forecast(state, event):
                "observed_at_ms": ob["observed_at_ms"], "daemon_seq": ob["daemon_seq"],
                "binding_limit": nearest, "limits": forecasts, "search_stop": search_stop, "finish": finish}
     return {"recent": recent, "latest": ob, "first": first,
-            "round_durations": round_durations, "round_anchor": round_anchor}, payload
+            "step_durations": step_durations, "step_anchor": step_anchor}, payload
 
 
 def track_queue(state, event):

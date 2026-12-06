@@ -155,7 +155,16 @@ class ConsumerWorkers:
                 failed = False
                 if not advanced:
                     self.stop.wait(0.05)
-            except Exception as error:
+            except (
+                sqlite3.Error,
+                ValueError,
+                TypeError,
+                KeyError,
+                OSError,
+                ArithmeticError,
+                LookupError,
+                RuntimeError,
+            ) as error:
                 if not failed:
                     self.on_error(consumer.stream, error)
                     failed = True
@@ -174,8 +183,9 @@ class ConsumerWorkers:
             try:
                 if all(self.store.caught_up(consumer) for consumer in self.consumers):
                     return True
-            except sqlite3.Error:
-                pass
+            except sqlite3.OperationalError:
+                time.sleep(0.05)
+                continue
             time.sleep(0.05)
         return False
 

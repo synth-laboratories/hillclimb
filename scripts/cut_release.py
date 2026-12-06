@@ -273,6 +273,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     tag = _validate_version(args.version, args.channel)
+    require(tuple(map(int,args.version.split(".dev")[0].split("."))) < (0,2,0),
+            "Use stage_release_set.py with qualified platform wheels for v0.2.0 or later")
     branch = "nightly" if args.channel == "nightly" else "main"
     source_repo = args.source_repo.expanduser().resolve()
     source_cli = source_repo / "hillclimb-cli"

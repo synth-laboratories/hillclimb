@@ -24,6 +24,7 @@ from .client import (
     Json,
     Run,
     _event_frames,
+    post_command,
 )
 
 __all__ = [
@@ -31,14 +32,42 @@ __all__ = [
     "HttpClient",
     "PreflightError",
     "RunStatusKind",
+    "TERMINAL_STATUSES",
     "exit_code_for_status",
     "format_event_line",
     "open_run_client",
     "stream_logs",
 ]
 
-_TERMINAL_STATUSES = frozenset({"cancelled", "completed", "failed", "in_doubt", "cap_reached"})
-_TERMINAL_EVENT_KINDS = frozenset({"completed", "cancelled", "in_doubt", "reservation_breached", "budget_refused", "cap_reached"})
+TERMINAL_STATUSES = frozenset({"cancelled", "completed", "failed", "in_doubt", "cap_reached"})
+_TERMINAL_STATUSES = TERMINAL_STATUSES
+# Every engine event kind after which the run may be stopped, held, or limit-paused. A
+# follower re-reads status on these and stops only once status is terminal or a cap pause,
+# so over-inclusion is safe; a missing kind leaves `--follow` hanging. tests/
+# test_ops_surface.py parses hillclimb-engine and fails on any unclassified kind.
+_TERMINAL_EVENT_KINDS = frozenset(
+    {
+        "completed",
+        "cancelled",
+        "paused",
+        "in_doubt",
+        "reservation_breached",
+        "budget_refused",
+        "budget_exhausted",
+        "cap_reached",
+        "wall_limit_reached",
+        "engine_step_failed",
+        "infra_unavailable",
+        "provider_quota_exhausted",
+        "flash_in_doubt_bound_exceeded",
+        "flash_role_in_doubt_bound_exceeded",
+        "proposer_unavailable",
+        "flash_cancel_in_doubt",
+        "flash_cancelled",
+        "flash_wound_down",
+        "self_trial_in_doubt",
+    }
+)
 _MILESTONE_STATUS_REFRESH_KINDS = frozenset(
     {
         "created",
@@ -63,9 +92,30 @@ class ExitCode(IntEnum):
     """Semantic process exit codes for CLI runs and log followers."""
 
     COMPLETED = 0
+    STOPPED = 1
     CAP_REACHED = 2
     IN_DOUBT = 3
     PREFLIGHT_ERROR = 4
+    INFRA_UNAVAILABLE = 5
+    PROVIDER_QUOTA_EXHAUSTED = 6
+    ENGINE_STEP_FAILED = 7
+
+
+# Typed stop reasons the engine writes as `<code>: <detail>` on a cancelled run.
+_TYPED_STOP_EXIT_CODES: tuple[tuple[str, ExitCode], ...] = (
+    ("budget_exhausted", ExitCode.CAP_REACHED),
+    ("infra_unavailable", ExitCode.INFRA_UNAVAILABLE),
+    ("provider_quota_exhausted", ExitCode.PROVIDER_QUOTA_EXHAUSTED),
+    ("engine_step_failed", ExitCode.ENGINE_STEP_FAILED),
+)
+
+
+def _typed_stop_exit_code(reason: str) -> Optional[ExitCode]:
+    """The exit code for a typed stop reason (`<code>` or `<code>: <detail>`), if typed."""
+    for code, exit_code in _TYPED_STOP_EXIT_CODES:
+        if reason == code or reason.startswith(f"{code}:"):
+            return exit_code
+    return None
 
 
 class RunStatusKind(StrEnum):
@@ -169,7 +219,7 @@ def format_event_line(event: Union[Event, Mapping[str, object]]) -> str:
 
     iteration = raw.get("iteration")
     if iteration is None:
-        iteration = raw.get("round")
+        iteration = raw.get("round")  # compat: pre-rebuild native daemon emits "round"
     if iteration is None:
         iteration = raw.get("generation")
 
@@ -341,8 +391,22 @@ def exit_code_for_status(status: Mapping[str, object]) -> int:
     if raw_status in {RunStatusKind.COMPLETED, RunStatusKind.RUNNING, RunStatusKind.PAUSED}:
         return int(ExitCode.COMPLETED)
     if raw_status in {RunStatusKind.CANCELLED, RunStatusKind.FAILED}:
-        return 1
+        typed = _typed_stop_exit_code(str(status.get("reason") or "").strip())
+        return int(typed if typed is not None else ExitCode.STOPPED)
     return int(ExitCode.COMPLETED)
+
+
+def headless_exit_code(status: Mapping[str, object]) -> int:
+    outcome = ExitCode(exit_code_for_status(status))
+    return {
+        ExitCode.COMPLETED: 0,
+        ExitCode.STOPPED: 6 if status.get("status") == "cancelled" else 5,
+        ExitCode.CAP_REACHED: 4,
+        ExitCode.PROVIDER_QUOTA_EXHAUSTED: 4,
+        ExitCode.IN_DOUBT: 75,
+        ExitCode.INFRA_UNAVAILABLE: 75,
+        ExitCode.ENGINE_STEP_FAILED: 5,
+    }[outcome]
 
 
 def _merge_status_context(
@@ -411,6 +475,7 @@ def stream_logs(
 
         enriched = _merge_status_context(envelope, latest_status)
         if json_mode:
+            enriched.setdefault("schema_version", "hillclimb.cli.logs.v1")
             out.write(json.dumps(enriched, sort_keys=True, ensure_ascii=False) + "\n")
         else:
             out.write(format_event_line(enriched) + "\n")
@@ -519,21 +584,19 @@ class HttpClient:
         if command not in commands_with_value and value is not None:
             raise HillclimbError(f"{command} does not take a value")
         identifier = op_id if op_id is not None else uuid4()
-        try:
-            return self._json(
-                "POST",
-                "/v1/commands?enqueue=true" if enqueue else "/v1/commands",
-                {
-                    "schema": "hillclimb.command.v1",
-                    "op_id": str(identifier),
-                    "actor": "human",
-                    "expected_epoch": expected_epoch,
-                    "command": command.value if value is None else {command.value: value},
-                },
-            )
-        except HillclimbError as error:
-            scope = f" at epoch {expected_epoch}" if expected_epoch is not None else ""
-            raise HillclimbError(f"operation {identifier}{scope}: {error}") from error
+        return post_command(
+            self._http,
+            "/v1/commands?enqueue=true" if enqueue else "/v1/commands",
+            {
+                "schema": "hillclimb.command.v1",
+                "op_id": str(identifier),
+                "actor": "human",
+                "expected_epoch": expected_epoch,
+                "command": command.value if value is None else {command.value: value},
+            },
+            identifier,
+            expected_epoch,
+        )
 
     def slice(
         self,

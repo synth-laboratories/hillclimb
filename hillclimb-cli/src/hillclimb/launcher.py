@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from importlib.metadata import PackageNotFoundError, distribution
 import json
 import os
@@ -15,12 +16,68 @@ from urllib.parse import unquote, urlsplit
 from .client import HillclimbError
 
 
-ALGORITHMS = (
-    {"id": "gepa", "name": "GEPA", "aliases": ()},
-    {"id": "mipro", "name": "MIPROv2", "aliases": ("miprov2",)},
-    {"id": "go-ex", "name": "GELO", "aliases": ("gelo",)},
+class OptimizerType(StrEnum):
+    """High-level optimizer paradigm: structured specialty vs open-ended autoresearch."""
+
+    SPECIALTY = "specialty"
+    AUTORESEARCH = "autoresearch"
+
+
+_ALGORITHM_VERSIONS = json.loads(Path(__file__).with_name("algorithm_versions.json").read_text(encoding="utf-8"))
+_ALGORITHM_ENTRIES = (
+    {"id": "gepa", "name": "GEPA", "optimizer_type": OptimizerType.SPECIALTY.value, "developer": "Synth", "aliases": ()},
+    {"id": "gepa-ai", "name": "GEPA (gepa-ai)", "optimizer_type": OptimizerType.SPECIALTY.value, "developer": "gepa-ai", "aliases": ("gepa_ai",)},
+    {"id": "mipro", "name": "MIPROv2", "optimizer_type": OptimizerType.SPECIALTY.value, "developer": "Synth", "aliases": ("miprov2",)},
+    {"id": "go-ex", "name": "GELO", "optimizer_type": OptimizerType.SPECIALTY.value, "developer": "Synth", "aliases": ("gelo",)},
+    {"id": "mapo", "name": "MAPO", "optimizer_type": OptimizerType.SPECIALTY.value, "developer": "Synth", "aliases": ()},
+    {"id": "ohco", "name": "OHCO", "optimizer_type": OptimizerType.SPECIALTY.value, "developer": "Synth", "aliases": ()},
+    {"id": "autoresearch", "name": "AR-SINGLE", "optimizer_type": OptimizerType.AUTORESEARCH.value, "developer": "Synth", "aliases": ("ar-single",)},
+    {"id": "autoresearch-swarms", "name": "AR-SWARM", "optimizer_type": OptimizerType.AUTORESEARCH.value, "developer": "Synth", "aliases": ("ar-swarm",)},
 )
+class AlgorithmNotShipped(HillclimbError):
+    def __init__(self, algorithm: str):
+        self.code = "algorithm_not_shipped"
+        self.algorithm = algorithm
+        self.planned_release = "0.3.0" if algorithm in ("autoresearch", "autoresearch-swarms") else None
+        detail = f"{algorithm} is unavailable in Hillclimb 0.2.0"
+        if self.planned_release:
+            detail += f" (planned for {self.planned_release})"
+        super().__init__(detail)
+
+
+def _gepa_release() -> bool:
+    manifest = Path(__file__).parent / "native" / "manifest.json"
+    try:
+        release = json.loads(manifest.read_bytes())
+    except FileNotFoundError:
+        return False
+    return release.get("channel") == "release" and release.get("version") == "0.2.0"
+
+
+GEPA_RELEASE = _gepa_release()
+
+
+def require_shipped_algorithm(name: str) -> None:
+    if GEPA_RELEASE and name not in ("gepa", "eval"):
+        lowered = name.strip().lower()
+        for entry in _ALGORITHM_ENTRIES:
+            if lowered in (entry["id"], *entry["aliases"]):
+                if entry["id"] == "gepa":
+                    return
+                raise AlgorithmNotShipped(entry["id"])
+        raise AlgorithmNotShipped(lowered)
+
+
+ALGORITHMS = tuple({**entry, "version": _ALGORITHM_VERSIONS[entry["id"]]} for entry in _ALGORITHM_ENTRIES
+                   if not GEPA_RELEASE or entry["id"] == "gepa")
 ALGORITHM_CHOICES = tuple(value for entry in ALGORITHMS for value in (entry["id"], *entry["aliases"]))
+
+
+def algorithm_version(name: str) -> str | None:
+    lowered = name.strip().lower()
+    if lowered in _ALGORITHM_VERSIONS:
+        return _ALGORITHM_VERSIONS[lowered]
+    return next((entry["version"] for entry in ALGORITHMS if lowered in entry["aliases"]), None)
 
 
 def _is_checkout(source: Path) -> bool:
@@ -52,19 +109,37 @@ def local_source() -> Path | None:
 def default_daemon() -> str:
     if configured := os.environ.get("HILLCLIMB_DAEMON"):
         return configured
+    bundled = Path(__file__).resolve().parent / "native" / "hillclimb-daemon"
+    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return str(bundled)
     source = local_source()
     if source is not None:
         daemon = source / ".hillclimb/bin/hillclimb-daemon"
         if daemon.is_file() and os.access(daemon, os.X_OK):
             return str(daemon)
-    bundled = Path(__file__).resolve().parent / "native" / "hillclimb-daemon"
-    if bundled.is_file() and os.access(bundled, os.X_OK):
-        return str(bundled)
     return "hillclimb-daemon"
 
 
+def _algorithm_entry(name: str) -> dict:
+    lowered = name.strip().lower()
+    for entry in _ALGORITHM_ENTRIES:
+        if lowered in (entry["id"], *entry["aliases"]):
+            return entry
+    raise HillclimbError(f"Unknown optimizer algorithm {name!r}")
+
+
+def recorded_algorithm_id(name: str) -> str:
+    """Resolve a stored run's algorithm, including profiles from older releases."""
+    return str(_algorithm_entry(name)["id"])
+
+
 def canonical_algorithm(name: str) -> str:
-    return next(entry["id"] for entry in ALGORITHMS if name in (entry["id"], *entry["aliases"]))
+    require_shipped_algorithm(name)
+    return recorded_algorithm_id(name)
+
+
+def optimizer_type_for(name: str) -> OptimizerType:
+    return OptimizerType(_algorithm_entry(name)["optimizer_type"])
 
 
 def read_config(path: Path) -> dict:
@@ -86,6 +161,7 @@ class Container:
     tasks: int | None
     config: Path | None
     entrypoint: Path | None = None
+    preset: object | None = None
 
 
 def containers(project: Path, directory: Path | None = None) -> list[Container]:
@@ -128,13 +204,24 @@ def containers(project: Path, directory: Path | None = None) -> list[Container]:
             result[path.stem] = Container(path.stem, kind, algorithm, len(tasks), path.resolve())
     source = local_source() if directory is None else None
     if source is not None:
-        for name, algorithm in (
-            ("banking77", "gepa"), ("craftax", "go-ex"),
-            ("craftax-rs-gepa", "gepa"), ("healthbench2", "gepa"),
-        ):
-            entrypoint = source / name
-            if name not in result and entrypoint.is_file() and os.access(entrypoint, os.X_OK):
-                result[name] = Container(name, "benchmark", algorithm, None, None, entrypoint.resolve())
+        from . import bench
+
+        for preset in bench.discover_presets(source):
+            if preset.id not in result:
+                result[preset.id] = Container(
+                    preset.id,
+                    "benchmark",
+                    preset.algorithm,
+                    None,
+                    None,
+                    preset.path,
+                    preset=preset,
+                )
+        foreign_ohco = source / "craftax-hh-ohco"
+        if "craftax-hh-ohco" not in result and foreign_ohco.is_file() and os.access(foreign_ohco, os.X_OK):
+            result["craftax-hh-ohco"] = Container(
+                "craftax-hh-ohco", "benchmark", "ohco", None, None, foreign_ohco.resolve()
+            )
     return list(result.values())
 
 
@@ -150,7 +237,7 @@ def pick_campaign(
     if algorithm is None:
         algorithm = radiolist_dialog(
             title="Hillclimb", text="Algorithm",
-            values=[(entry["id"], entry["name"]) for entry in ALGORITHMS],
+            values=[(entry["id"], f"{entry['name']} · {entry['optimizer_type']}") for entry in ALGORITHMS],
             ok_text="Next",
         ).run()
     if algorithm is None:
@@ -196,15 +283,30 @@ def craftax_daemon(selected: str, source: Path | None) -> str:
 
 
 def craftax_manifest(target: Container, arguments) -> dict:
-    command = [str(target.entrypoint), "--smoke", "--manifest"]
-    if arguments.trials is not None:
-        command.extend(("--rounds", str(arguments.trials)))
-    if arguments.seed is not None:
-        command.extend(("--seed", str(arguments.seed)))
-    environment = os.environ.copy()
-    arguments.daemon = craftax_daemon(arguments.daemon, target.entrypoint.parent)
-    if arguments.daemon != "hillclimb-daemon":
-        environment["HILLCLIMB_DAEMON"] = arguments.daemon
+    if target.preset is not None:
+        from . import bench
+
+        source = local_source()
+        arguments.daemon = craftax_daemon(arguments.daemon, source)
+        resolved = bench.resolve_preset_command(
+            target.preset,
+            source,
+            smoke=True,
+            seed=arguments.seed,
+            daemon=arguments.daemon,
+            extra_args=("--manifest",),
+        )
+        command = list(resolved.argv)
+        environment = {**os.environ, **resolved.env_overrides}
+    else:
+        assert target.entrypoint is not None
+        command = [str(target.entrypoint), "--smoke", "--manifest"]
+        if arguments.seed is not None:
+            command.extend(("--seed", str(arguments.seed)))
+        environment = os.environ.copy()
+        arguments.daemon = craftax_daemon(arguments.daemon, target.entrypoint.parent)
+        if arguments.daemon != "hillclimb-daemon":
+            environment["HILLCLIMB_DAEMON"] = arguments.daemon
     manifest = json.loads(subprocess.check_output(command, env=environment))
     if manifest.get("algorithm_id") != "gepa" or "craftax" not in manifest.get("runtime", {}):
         raise HillclimbError("Craftax launcher returned an incompatible manifest")
@@ -213,12 +315,24 @@ def craftax_manifest(target: Container, arguments) -> dict:
 
 def start_benchmark(target: Container, arguments) -> None:
     if arguments.detach or arguments.run_id or arguments.seed is not None or arguments.tick_millis is not None:
-        raise HillclimbError("This benchmark accepts --headless, --iterations, and --directory")
+        raise HillclimbError("This benchmark accepts --headless and --directory")
+    if target.preset is not None:
+        from . import bench
+
+        extra = ["--output", str(arguments.directory.resolve())] if arguments.directory is not None else []
+        resolved = bench.resolve_preset_command(
+            target.preset,
+            local_source(),
+            headless=arguments.headless,
+            daemon=arguments.daemon,
+            extra_args=extra,
+        )
+        environment = {**os.environ, **resolved.env_overrides}
+        subprocess.run(list(resolved.argv), env=environment, check=True)
+        return
     command = [str(target.entrypoint)]
     if arguments.headless:
         command.append("--plain")
-    if arguments.trials is not None:
-        command.extend(("--rounds", str(arguments.trials)))
     if arguments.directory is not None:
         command.extend(("--output", str(arguments.directory.resolve())))
     environment = os.environ.copy()

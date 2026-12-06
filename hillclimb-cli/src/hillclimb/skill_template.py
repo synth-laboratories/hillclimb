@@ -87,8 +87,7 @@ weight = 1.0
 
 [stop]
 cap_usd = 5.0
-max_rounds = 8
-patience_rounds = 4
+plateau_seconds_max = 600
 """
 
 _PYTHON_STARTER = '''"""Minimal Python Hillclimb optimization starter (native proxy metering)."""
@@ -145,8 +144,7 @@ mutable_levers = ["predictor"]
 
 [stop]
 cap_usd = 5.0
-max_rounds = 8
-patience_rounds = 4
+plateau_seconds_max = 600
 """
 
 _DSPY_STARTER = '''"""Minimal DSPy-compatible Hillclimb starter (native metering, zero external proxy)."""
@@ -215,8 +213,7 @@ mutable_levers = ["system_prompt"]
 
 [stop]
 cap_usd = 5.0
-max_rounds = 8
-patience_rounds = 4
+plateau_seconds_max = 600
 """
 
 _GEPA_AI_STARTER = '''"""Minimal gepa-ai-compatible Hillclimb starter (native proxy metering)."""
@@ -250,34 +247,133 @@ if __name__ == "__main__":
 _CONTAINER_TOML = """algorithm_id = "gepa"
 cap_micros = 5_000_000
 effect_ceiling_micros = 100_000
+cache_mode = "off"
 
 [search]
 seed = 1
+seed_policy = "sha256:a248fff3d9d2ed63eb2bf09cdc4d38be60a3b816b49c3e6c1fee856adbf338c4"
 iterations = 8
-minibatch = 4
-train = ["train-0", "train-1", "train-2", "train-3"]
+minibatch = 2
+train = ["train-0", "train-1"]
 validation = ["val-0", "val-1"]
-final_test = ["test-0", "test-1"]
+final_test = ["test-0"]
+
+[search.options]
+mode = "adaptive"
+reflector = "direct_reflector"
+prompt_lever = "stage2_system"
+prompt_levers = ["stage2_system"]
+minibatch_early_stop = false
+
+[runtime.container]
+target_metadata_sha256 = "e80cd51ac0e14b2ab3f2d62312920e6a8c89e53d79ebae7614a3b9ceb6cb2c48"
+
+[runtime.container.seed_policy]
+model_route = "default"
+
+[runtime.container.seed_policy.prompts]
+stage2_system = "Classify the input accurately and concisely."
+
+[runtime.container.seed_policy.harness]
+
+[runtime.container.seed_policy.environment]
+
+[runtime.container.write_mask]
+prompts = true
+prompt_fields = ["stage2_system"]
+harness = false
+environment = false
+model_route = false
+weights = false
 
 [runtime.container.target]
-url = "http://127.0.0.1:8090"
+base_url = "http://127.0.0.1:8090"
+timeout_seconds = 30
+namespace = "starter"
+harness = "prompt_program"
+provider = "default"
 
 [runtime.container.target.tasks.train-0]
-split = "train_reflect"
+row_id = "train-0"
+
+[runtime.container.target.tasks.train-1]
+row_id = "train-1"
 
 [runtime.container.target.tasks.val-0]
-split = "val_pareto"
+row_id = "val-0"
+
+[runtime.container.target.tasks.val-1]
+row_id = "val-1"
 
 [runtime.container.target.tasks.test-0]
-split = "final_test"
+row_id = "test-0"
+
+[runtime.container.rollout]
+ceiling_micros = 25_000
+tokens_max = 8192
+
+[runtime.container.rollout.queue]
+slots = 4
+requests_per_minute = 300
+tokens_per_minute = 2_000_000
+proposer_slots = 1
+proposer_requests_per_minute = 30
+proposer_tokens_per_minute = 500_000
+
+[runtime.container.role]
+runtime_revision = "starter-container-role-v1"
+workspace_manifest_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[runtime.container.role.agent]
+kind = "direct_reflector"
+endpoint = "http://127.0.0.1:8091/v1/chat/completions"
+model = "default"
+timeout_seconds = 30
+output_tokens_max = 2048
+
+[runtime.container.role.proxy]
+upstream_origin = "http://127.0.0.1:8091"
+request_ceiling_micros = 100_000
+request_tokens_max = 8192
+timeout_seconds = 30
+
+[runtime.container.role.proxy.queue]
+slots = 4
+requests_per_minute = 300
+tokens_per_minute = 2_000_000
+proposer_slots = 1
+proposer_requests_per_minute = 30
+proposer_tokens_per_minute = 500_000
 """
 
-_CONTAINER_STARTER = '''"""Minimal local HTTP container target for `hillclimb run --config optimizer.toml`."""
+_CONTAINER_STARTER = '''"""Minimal Containers-protocol HTTP target for `hillclimb run --config optimizer.toml`."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from uuid import uuid4
+
+METADATA = {
+    "runtime": {"runtime_id": "hillclimb-starter-container"},
+    "policy_revision": {
+        "schema_version": "synth.policy-revision.v1",
+        "profiles": ["next_rollout_update.v1"],
+        "adapters": {"prompt_program": ["config", "prompt_fields"]},
+    },
+}
+
+_REVISIONS: dict[str, dict[str, str]] = {}
+_PREPARED: set[str] = set()
+_ROLLOUTS: dict[str, dict[str, object]] = {}
+
+
+def _sha256(value: object) -> str:
+    raw = json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 class TargetHandler(BaseHTTPRequestHandler):
@@ -285,15 +381,105 @@ class TargetHandler(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             self._send(200, {"status": "ok"})
             return
+        if self.path == "/metadata":
+            self._send(200, METADATA)
+            return
+        if self.path.startswith("/rollouts/"):
+            parts = self.path.strip("/").split("/")
+            rollout_id = parts[1] if len(parts) >= 2 else ""
+            item = _ROLLOUTS.get(rollout_id)
+            if item is None:
+                self._send(404, {"error": "unknown rollout"})
+                return
+            if len(parts) == 2:
+                self._send(
+                    200,
+                    {
+                        "rollout_id": rollout_id,
+                        "policy_revision_id": item["policy_revision_id"],
+                        "status": "completed",
+                    },
+                )
+                return
+            if len(parts) == 3 and parts[2] == "reward":
+                self._send(
+                    200,
+                    {
+                        "rollout_id": rollout_id,
+                        "reward": item["reward"],
+                        "cost_micros": item["cost_micros"],
+                        "tokens": item["tokens"],
+                    },
+                )
+                return
+            if len(parts) == 3 and parts[2] == "trace":
+                self._send(
+                    200,
+                    {
+                        "schema_version": "synth.trace.v5",
+                        "rollout_id": rollout_id,
+                        "closed": True,
+                        "events": [
+                            {
+                                "event_type": "task.scored",
+                                "payload": {
+                                    "task_id": item["task_id"],
+                                    "reward": item["reward"],
+                                    "feedback": item["feedback"],
+                                },
+                            }
+                        ],
+                    },
+                )
+                return
         self._send(404, {"error": "not found"})
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length) or b"{}")
-        if self.path == "/evaluate":
-            prompt = str(payload.get("policy", {}).get("instructions", ""))
+        if self.path == "/policy-revisions":
+            components = payload.get("components") or {}
+            prompt_fields = {
+                str(k): str(v) for k, v in (components.get("prompt_fields") or {}).items()
+            }
+            revision_id = "polrev_" + _sha256(payload)
+            _REVISIONS[revision_id] = prompt_fields
+            self._send(200, {"policy_revision_id": revision_id})
+            return
+        if self.path.startswith("/policy-revisions/") and self.path.endswith("/prepare"):
+            revision_id = self.path.strip("/").split("/")[1]
+            if revision_id not in _REVISIONS:
+                self._send(409, {"error": "unknown policy revision"})
+                return
+            _PREPARED.add(revision_id)
+            self._send(
+                200,
+                {
+                    "policy_revision_id": revision_id,
+                    "state": "ready",
+                    "actual_binding": {"policy_revision_id": revision_id},
+                },
+            )
+            return
+        if self.path == "/rollout":
+            revision_id = str(payload.get("policy_revision_id", ""))
+            task_id = str(payload.get("task_id", ""))
+            if revision_id not in _PREPARED:
+                self._send(409, {"error": "policy revision not prepared"})
+                return
+            prompt = _REVISIONS[revision_id].get("stage2_system", "")
             score = 1.0 if "accurate" in prompt.lower() else 0.25
-            self._send(200, {"score": score, "trace": {"prompt_len": len(prompt)}})
+            rollout_id = str(uuid4())
+            _ROLLOUTS[rollout_id] = {
+                "rollout_id": rollout_id,
+                "policy_revision_id": revision_id,
+                "task_id": task_id,
+                "reward": score,
+                "feedback": "accurate keyword present" if score == 1.0 else "missing accurate keyword",
+                "cost_micros": 0,
+                "tokens": 0,
+            }
+            self._send(200, {"rollout_id": rollout_id, "policy_revision_id": revision_id})
             return
         self._send(404, {"error": "not found"})
 
@@ -313,27 +499,115 @@ if __name__ == "__main__":
 _HARBOR_TOML = """algorithm_id = "gepa"
 cap_micros = 5_000_000
 effect_ceiling_micros = 100_000
+cache_mode = "off"
 
 [search]
 seed = 1
+seed_policy = "sha256:9446e24a25b48d98af6f9b9374e3cda86052ddf41ceb8958f7fab7b826b90372"
 iterations = 4
 minibatch = 2
 train = ["task-train-0", "task-train-1"]
 validation = ["task-val-0"]
 final_test = ["task-test-0"]
 
-[runtime.harbor]
-mode = "local"
-network_disabled_verifier = true
+[search.options]
+mode = "adaptive"
+reflector = "direct_reflector"
+prompt_lever = "stage2_system"
+prompt_levers = ["stage2_system"]
+minibatch_early_stop = false
+
+[runtime.harbor.seed_policy]
+model_route = "default"
+
+[runtime.harbor.seed_policy.prompts]
+stage2_system = "Complete the workspace task and write the verified result to /workspace/output.txt."
+
+[runtime.harbor.seed_policy.harness]
+
+[runtime.harbor.seed_policy.environment]
+
+[runtime.harbor.write_mask]
+prompts = true
+prompt_fields = ["stage2_system"]
+harness = false
+environment = false
+model_route = false
+weights = false
+
+[runtime.harbor.target]
+workspace = "."
+timeout_seconds = 120
 
 [runtime.harbor.target.tasks.task-train-0]
-split = "train_reflect"
+agent_image = "hillclimb-agent:latest"
+verifier_image = "hillclimb-verifier:latest"
+
+[runtime.harbor.target.tasks.task-train-1]
+agent_image = "hillclimb-agent:latest"
+verifier_image = "hillclimb-verifier:latest"
 
 [runtime.harbor.target.tasks.task-val-0]
-split = "val_pareto"
+agent_image = "hillclimb-agent:latest"
+verifier_image = "hillclimb-verifier:latest"
 
 [runtime.harbor.target.tasks.task-test-0]
-split = "final_test"
+agent_image = "hillclimb-agent:latest"
+verifier_image = "hillclimb-verifier:latest"
+
+[runtime.harbor.rollout]
+ceiling_micros = 25_000
+tokens_max = 8192
+
+[runtime.harbor.rollout.queue]
+slots = 4
+requests_per_minute = 300
+tokens_per_minute = 2_000_000
+proposer_slots = 1
+proposer_requests_per_minute = 30
+proposer_tokens_per_minute = 500_000
+
+[runtime.harbor.rollout_proxy]
+agent_relay_host = "host.docker.internal"
+
+[runtime.harbor.rollout_proxy.proxy]
+upstream_origin = "http://127.0.0.1:8091"
+request_ceiling_micros = 100_000
+request_tokens_max = 8192
+timeout_seconds = 30
+
+[runtime.harbor.rollout_proxy.proxy.queue]
+slots = 4
+requests_per_minute = 300
+tokens_per_minute = 2_000_000
+proposer_slots = 1
+proposer_requests_per_minute = 30
+proposer_tokens_per_minute = 500_000
+
+[runtime.harbor.role]
+runtime_revision = "starter-harbor-role-v1"
+workspace_manifest_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[runtime.harbor.role.agent]
+kind = "direct_reflector"
+endpoint = "http://127.0.0.1:8091/v1/chat/completions"
+model = "default"
+timeout_seconds = 30
+output_tokens_max = 2048
+
+[runtime.harbor.role.proxy]
+upstream_origin = "http://127.0.0.1:8091"
+request_ceiling_micros = 100_000
+request_tokens_max = 8192
+timeout_seconds = 30
+
+[runtime.harbor.role.proxy.queue]
+slots = 4
+requests_per_minute = 300
+tokens_per_minute = 2_000_000
+proposer_slots = 1
+proposer_requests_per_minute = 30
+proposer_tokens_per_minute = 500_000
 """
 
 _HARBOR_TASK_SPEC = """[task]
@@ -380,19 +654,25 @@ Use `hillclimb` CLI commands or `hillclimb mcp` tools to launch, inspect, steer,
 
 ## Quick CLI Reference
 
-- Discover runtime capabilities and installed adapters:
+- Authenticate to Synth Cloud and verify identity:
+  `hillclimb login`
+  `hillclimb whoami`
+- Discover runtime capabilities, algorithms, and providers:
   `hillclimb capabilities --json`
+  `hillclimb algorithms --json`
+  `hillclimb providers --json`
 - Scaffold a starter project (`python`, `dspy`, `gepa-ai`, `container`, `harbor`):
   `hillclimb init python --dir .`
-- Launch a campaign detached and stream events:
+- Validate (`--dry-run` → `hc.plan`) or launch a campaign detached and stream events:
+  `hillclimb run benchmarks/autoresearch/requests/classic_agy_inspired.toml --dry-run --json`
   `hillclimb run --config optimizer.toml --detach --json`
   `hillclimb logs -f <run_id> --json`
-- Inspect status, steer, pause, resume, or fork a checkpoint slice:
+- Inspect status, reply/steer, pause, resume, or fork a checkpoint slice:
   `hillclimb status <run_id> --json`
   `hillclimb pause <run_id> --op-id <uuid>`
-  `hillclimb steer <run_id> "Focus on edge-case parse accuracy" --op-id <uuid>`
+  `hillclimb reply <run_id> "Focus on edge-case parse accuracy" --op-id <uuid>`
   `hillclimb resume <run_id> --live --op-id <uuid>`
-  `hillclimb slice <run_id> --destination /abs/path/to/child --proposal`
+  `hillclimb fork <run_id> --destination /abs/path/to/child --proposal`
 
 ## Semantic Exit Codes
 
@@ -403,19 +683,29 @@ Use `hillclimb` CLI commands or `hillclimb mcp` tools to launch, inspect, steer,
 
 ## MCP Server (`hillclimb mcp`)
 
-Run `hillclimb mcp` over stdio JSON-RPC 2.0 (or `--url http://127.0.0.1:<port>` for an HTTP daemon).
+Run `hillclimb mcp` over stdio JSON-RPC 2.0 (or `--url http://127.0.0.1:<port>` for an HTTP daemon). `tools/list` exposes 15 bounded tools (`12` `run_*` operator tools + `3` `session_*` TUI attach tools):
 
-- **Bounded tools:**
-  - `hillclimb_capabilities`
-  - `hillclimb_start`
-  - `hillclimb_status`
-  - `hillclimb_tail(after_seq, limit)`
-  - `hillclimb_inspect_failures(policy_id, limit)` (search splits only; `final_test` stays sealed)
-  - `hillclimb_control(action, op_id, ...)` (`pause` | `resume` | `steer_proposer` | `inject_candidate`)
-  - `hillclimb_slice(at_seq, intervention)`
-  - `hillclimb_champion`
+- **12 Operator `run_*` tools:**
+  - `run_capabilities`
+  - `run_launch`
+  - `run_get`
+  - `run_list`
+  - `run_wait`
+  - `run_control` (`pause` | `resume` | `cancel` | `update_limits` | `update_labels` | `steer_proposer` | `inject_candidate` | `algo_command`)
+  - `run_fork` (`at_seq`, `intervention`, `destination`)
+  - `run_messages`
+  - `run_events` (`after_seq`, `cursor`, `limit`)
+  - `run_failures` (`policy_id`, `limit`; search splits only, `final_test` stays sealed)
+  - `run_result`
+  - `run_output_read`
+- **3 Opt-in TUI `session_*` tools:**
+  - `session_list`
+  - `session_read_transcript`
+  - `session_submit_prompt`
 - **Subscribable resources & push events:**
   - Subscribe to `hillclimb://runs/{run_id}/status` and `hillclimb://runs/{run_id}/events` for `notifications/resources/updated`.
+  - Read live append-only research logs via `hillclimb://runs/{run_id}/research-log` (Markdown tree) and `hillclimb://runs/{run_id}/research-log.jsonl` (raw JSONL).
+  - Read agent skills directly over MCP via `hillclimb://skills/{research-log|hillclimb|autoresearch|autoresearch-swarms}` or invoke `prompts/get` (`hillclimb_research_log_skill`, `hillclimb_operator_skill`).
   - Supply `_meta.progressToken` to receive `notifications/progress` on generation/rollout milestones.
   - Listen for `notifications/message` on `frontier_accepted`, `budget_warning`, `in_doubt`, and `completed`.
 """

@@ -72,33 +72,35 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--registry", action="store_true")
     args = parser.parse_args(argv)
     result = verify(args.assets, args.tag, args.channel, args.manifest_sha256, check_git=True)
-    wheel = args.assets / result["filename"]
-    local = json.loads(bounded_file(Path(str(wheel) + ".publish.attestation"), 1024 * 1024))
-    attestation = local
-    if args.registry:
-        url = f"https://pypi.org/integrity/{PACKAGE_NAME}/{result['version']}/{result['filename']}/provenance"
-        with urllib.request.urlopen(url, timeout=30) as response:
-            raw = response.read(1024 * 1024 + 1)
-        require(len(raw) <= 1024 * 1024, "registry provenance exceeds bound")
-        provenance = json.loads(raw)
-        attestation = selected_attestation(provenance, local)
-        from pypi_attestations import Provenance
+    selected = result["wheels"] if "wheels" in result else {result["filename"]:result["wheel_sha256"]}
+    for filename, wheel_sha256 in selected.items():
+        wheel = args.assets / filename
+        local = json.loads(bounded_file(Path(str(wheel) + ".publish.attestation"), 1024 * 1024))
+        attestation = local
+        if args.registry:
+            url = f"https://pypi.org/integrity/{PACKAGE_NAME}/{result['version']}/{filename}/provenance"
+            with urllib.request.urlopen(url, timeout=30) as response:
+                raw = response.read(1024 * 1024 + 1)
+            require(len(raw) <= 1024 * 1024, "registry provenance exceeds bound")
+            provenance = json.loads(raw)
+            attestation = selected_attestation(provenance, local)
+            from pypi_attestations import Provenance
 
-        Provenance.model_validate(provenance)
-        (args.assets / "registry-provenance.json").write_bytes(raw)
-    verify_signature(attestation, wheel)
-    print(
-        json.dumps(
-            {
-                "verified": True,
-                "registry": args.registry,
-                "identity": IDENTITY,
-                "publisher": PUBLISHER,
-                "wheel_sha256": result["wheel_sha256"],
-            },
-            sort_keys=True,
+            Provenance.model_validate(provenance)
+            (args.assets / (filename + ".provenance.json" if "wheels" in result else "registry-provenance.json")).write_bytes(raw)
+        verify_signature(attestation, wheel)
+        print(
+            json.dumps(
+                {
+                    "verified": True,
+                    "registry": args.registry,
+                    "identity": IDENTITY,
+                    "publisher": PUBLISHER,
+                    "wheel_sha256": wheel_sha256,
+                },
+                sort_keys=True,
+            )
         )
-    )
 
 
 if __name__ == "__main__":

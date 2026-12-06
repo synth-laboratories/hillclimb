@@ -4,9 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "synth-hillclimb"
-version = "0.1.0"
+version = "0.2.0"
 description = "Rust-first prompt, context, skill, and agent harness optimization engine CLI and SDK"
-readme = "README.md"
+readme = {content-type = "text/markdown", text = """
+# Hillclimb
+
+Hillclimb provides a Python CLI and SDK for optimizing policies with GEPA.
+The v0.2.0 platform wheels bundle the native campaign daemon. Install with
+`uv tool install synth-hillclimb==0.2.0` and inspect the installed algorithm
+with `hillclimb algorithms --json`.
+"""}
 license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = [
@@ -18,19 +25,25 @@ dependencies = [
 
 [project.optional-dependencies]
 tui = [
+    "prompt_toolkit>=3,<4",
     "pillow>=10.1,<13",
-    "prompt-toolkit>=3,<4",
+]
+dspy = [
+    "synth-hillclimb[server]",
 ]
 mcp = [
     "mcp>=1,<2",
 ]
-all = [
-    "synth-hillclimb[tui,mcp]",
+swarms = [
+    "synth-ai>=0.44.2",
 ]
-
-[project.urls]
-Homepage = "https://github.com/synth-laboratories/hillclimb"
-Repository = "https://github.com/synth-laboratories/hillclimb"
+server = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.30,<1",
+]
+all = [
+    "synth-hillclimb[tui,dspy,mcp,swarms,server]",
+]
 
 [project.scripts]
 hillclimb = "hillclimb.cli:main"

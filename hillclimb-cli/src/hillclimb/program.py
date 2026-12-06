@@ -26,9 +26,12 @@ __all__ = [
     "Direction",
     "Lever",
     "LeverOperation",
+    "MeasuredU64",
     "Measurement",
+    "NoiseModel",
     "Objective",
     "Program",
+    "Reversibility",
     "Sensor",
     "Split",
     "StageProgram",
@@ -38,7 +41,11 @@ __all__ = [
 ]
 
 _PROGRAM_SCHEMA = "hillclimb.optimize-anything.program.v1"
+_PROGRAM_SCHEMA_V2 = "hillclimb.optimize-anything.program.v2"
 _ANNOTATION_SCHEMA = "synth.live-annotation-protocol.v1"
+_VALID_WRITE_MASK_AXES = frozenset(
+    {"prompts", "harness", "model", "topology", "compute", "readonly"}
+)
 _MAX_DECLARATIONS = 128
 _MAX_STRING_BYTES = 4096
 _MAX_LEVER_BYTES = 16 * 1024 * 1024
@@ -86,18 +93,106 @@ class Direction(StrEnum):
     MINIMIZE = "minimize"
 
 
+@dataclass(frozen=True, slots=True)
+class MeasuredU64:
+    """Explicit unsigned integer measurement keeping Unavailable distinct from 0."""
+
+    state: str
+    value: int | None = None
+    reason_code: str | None = None
+
+    @classmethod
+    def from_wire(cls, raw: object, name: str) -> MeasuredU64:
+        row = _document(raw, name)
+        state = row.get("state")
+        if state == "measured":
+            _exact_fields(row, {"state", "value"}, name)
+            val = row["value"]
+            if type(val) is not int or val < 0:
+                raise ValueError(f"{name} measured value must be a non-negative integer")
+            return cls(state="measured", value=val)
+        if state == "unavailable":
+            _exact_fields(row, {"state", "reason_code"}, name)
+            reason = _text(row["reason_code"], f"{name} reason_code")
+            if len(reason.encode("utf-8")) > 64:
+                raise ValueError(f"{name} reason_code exceeds 64 bytes")
+            return cls(state="unavailable", reason_code=reason)
+        raise ValueError(f"{name} state must be 'measured' or 'unavailable'")
+
+
+@dataclass(frozen=True, slots=True)
+class Reversibility:
+    mode: str
+    op_kind: str | None = None
+    cleanup_owner: str | None = None
+
+    @classmethod
+    def from_wire(cls, raw: object) -> Reversibility:
+        row = _document(raw, "lever reversibility")
+        mode = row.get("mode")
+        if mode in {"parent_digest_rollback", "irreversible_spend_only"}:
+            _exact_fields(row, {"mode"}, "lever reversibility")
+            return cls(mode=str(mode))
+        if mode == "compensating_op":
+            _exact_fields(
+                row, {"mode", "op_kind", "cleanup_owner"}, "lever reversibility"
+            )
+            return cls(
+                mode="compensating_op",
+                op_kind=_text(row["op_kind"], "reversibility op_kind", max_bytes=128),
+                cleanup_owner=_text(
+                    row["cleanup_owner"], "reversibility cleanup_owner", max_bytes=128
+                ),
+            )
+        raise ValueError("unsupported lever reversibility mode")
+
+
+@dataclass(frozen=True, slots=True)
+class NoiseModel:
+    kind: str
+    obs_std: float | None = None
+    effective_trials: float | None = None
+
+    @classmethod
+    def from_wire(cls, raw: object) -> NoiseModel:
+        row = _document(raw, "sensor noise_model")
+        kind = row.get("kind")
+        if kind in {"deterministic", "uncalibrated"}:
+            _exact_fields(row, {"kind"}, "sensor noise_model")
+            return cls(kind=str(kind))
+        if kind == "gaussian_std":
+            _exact_fields(row, {"kind", "obs_std"}, "sensor noise_model")
+            std = row["obs_std"]
+            if type(std) not in (int, float) or not math.isfinite(std) or std <= 0:
+                raise ValueError("gaussian_std obs_std must be finite and > 0")
+            return cls(kind="gaussian_std", obs_std=float(std))
+        if kind == "beta_pseudo_count":
+            _exact_fields(row, {"kind", "effective_trials"}, "sensor noise_model")
+            trials = row["effective_trials"]
+            if (
+                type(trials) not in (int, float)
+                or not math.isfinite(trials)
+                or trials <= 0
+            ):
+                raise ValueError(
+                    "beta_pseudo_count effective_trials must be finite and > 0"
+                )
+            return cls(kind="beta_pseudo_count", effective_trials=float(trials))
+        raise ValueError("unsupported sensor noise_model kind")
+
+
 def _document(value: object, name: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping) or any(not isinstance(key, str) for key in value):
         raise ValueError(f"{name} must be an object with string keys")
     return value
 
 
-def _text(value: object, name: str) -> str:
+def _text(value: object, name: str, *, max_bytes: int = _MAX_STRING_BYTES) -> str:
     if (
         not isinstance(value, str)
         or not value.strip()
         or "\x00" in value
-        or len(value.encode("utf-8")) > _MAX_STRING_BYTES
+        or len(value.encode("utf-8")) > max_bytes
     ):
         raise ValueError(f"{name} must be nonempty bounded text")
     return value
@@ -173,25 +268,29 @@ class Lever:
     admit: str
     abi: str | None
     constraints: tuple[str, ...]
+    reversibility: Reversibility | None = None
+    write_mask_axis: str | None = None
+    estimated_cost_micros: MeasuredU64 | None = None
 
     @classmethod
-    def from_wire(cls, raw: object) -> Lever:
+    def from_wire(cls, raw: object, *, version: int = 1) -> Lever:
         row = _document(raw, "lever")
-        _exact_fields(
-            row,
-            {
-                "id",
-                "operation",
-                "binding",
-                "media_type",
-                "max_bytes",
-                "validate",
-                "admit",
-                "abi",
-                "constraints",
-            },
-            "lever",
-        )
+        expected = {
+            "id",
+            "operation",
+            "binding",
+            "media_type",
+            "max_bytes",
+            "validate",
+            "admit",
+            "abi",
+            "constraints",
+        }
+        if version == 2:
+            expected |= {"reversibility", "write_mask_axis", "estimated_cost_micros"}
+        elif version != 1:
+            raise ValueError(f"unsupported program version {version}")
+        _exact_fields(row, expected, "lever")
         operation = LeverOperation(_text(row["operation"], "lever operation"))
         binding = _text(row["binding"], "lever binding")
         media_type = _text(row["media_type"], "lever media type")
@@ -215,16 +314,30 @@ class Lever:
             abi = _text(abi, "source lever ABI")
         elif abi is not None or "/" in binding or "\\" in binding:
             raise ValueError("text lever must bind one named field without an ABI")
+        reversibility = None
+        write_mask_axis = None
+        estimated_cost_micros = None
+        if version == 2:
+            reversibility = Reversibility.from_wire(row["reversibility"])
+            write_mask_axis = _text(row["write_mask_axis"], "lever write_mask_axis")
+            if write_mask_axis not in _VALID_WRITE_MASK_AXES:
+                raise ValueError(f"unsupported lever write_mask_axis {write_mask_axis}")
+            estimated_cost_micros = MeasuredU64.from_wire(
+                row["estimated_cost_micros"], "lever estimated_cost_micros"
+            )
         return cls(
-            _text(row["id"], "lever id"),
+            _text(row["id"], "lever id", max_bytes=128),
             operation,
-            binding,
-            media_type,
+            _text(binding, "lever binding", max_bytes=512),
+            _text(media_type, "lever media type", max_bytes=128),
             maximum,
             _route(row["validate"], "lever validator"),
             _route(row["admit"], "lever admission"),
-            abi,
+            None if abi is None else _text(abi, "source lever ABI", max_bytes=512),
             _names(row["constraints"], "lever constraints"),
+            reversibility,
+            write_mask_axis,
+            estimated_cost_micros,
         )
 
     def require_payload(self, source: str) -> None:
@@ -248,24 +361,34 @@ class Sensor:
     splits: frozenset[Split]
     bounds: tuple[float, float] | None
     fields: tuple[str, ...]
+    noise_model: NoiseModel | None = None
+    cost_estimate_micros: MeasuredU64 | None = None
+    latency_p50_ms: int | None = None
+    latency_p95_ms: int | None = None
 
     @classmethod
-    def from_wire(cls, raw: object) -> Sensor:
+    def from_wire(cls, raw: object, *, version: int = 1) -> Sensor:
         row = _document(raw, "sensor")
-        _exact_fields(
-            row,
-            {
-                "id",
-                "unit",
-                "visibility",
-                "authority",
-                "measurement",
-                "splits",
-                "bounds",
-                "fields",
-            },
-            "sensor",
-        )
+        expected = {
+            "id",
+            "unit",
+            "visibility",
+            "authority",
+            "measurement",
+            "splits",
+            "bounds",
+            "fields",
+        }
+        if version == 2:
+            expected |= {
+                "noise_model",
+                "cost_estimate_micros",
+                "latency_p50_ms",
+                "latency_p95_ms",
+            }
+        elif version != 1:
+            raise ValueError(f"unsupported program version {version}")
+        _exact_fields(row, expected, "sensor")
         visibility = Visibility(_text(row["visibility"], "sensor visibility"))
         splits = frozenset(
             Split(split) for split in _names(row["splits"], "sensor splits")
@@ -285,15 +408,42 @@ class Sensor:
             ):
                 raise ValueError("sensor bounds must be a finite increasing interval")
             bounds = (float(interval[0]), float(interval[1]))
+        noise_model = None
+        cost_estimate_micros = None
+        latency_p50_ms = None
+        latency_p95_ms = None
+        if version == 2:
+            noise_model = NoiseModel.from_wire(row["noise_model"])
+            cost_estimate_micros = MeasuredU64.from_wire(
+                row["cost_estimate_micros"], "sensor cost_estimate_micros"
+            )
+            p50 = row["latency_p50_ms"]
+            p95 = row["latency_p95_ms"]
+            if type(p50) is not int or p50 < 0 or type(p95) is not int or p95 < p50:
+                raise ValueError(
+                    "sensor latency_p50_ms/p95_ms must be non-negative integers with p95 >= p50"
+                )
+            latency_p50_ms = p50
+            latency_p95_ms = p95
+        authority = Authority(_text(row["authority"], "sensor authority"))
+        measurement = Measurement(_text(row["measurement"], "sensor measurement"))
+        if authority is Authority.OBSERVER and measurement is Measurement.SETTLED:
+            raise ValueError(
+                "observer sensor cannot declare settled measurement authority"
+            )
         return cls(
-            _text(row["id"], "sensor id"),
-            _text(row["unit"], "sensor unit"),
+            _text(row["id"], "sensor id", max_bytes=128),
+            _text(row["unit"], "sensor unit", max_bytes=64),
             visibility,
-            Authority(_text(row["authority"], "sensor authority")),
-            Measurement(_text(row["measurement"], "sensor measurement")),
+            authority,
+            measurement,
             splits,
             bounds,
             _names(row["fields"], "sensor fields"),
+            noise_model,
+            cost_estimate_micros,
+            latency_p50_ms,
+            latency_p95_ms,
         )
 
     def reading(self, value: object) -> float:
@@ -342,27 +492,42 @@ class AnnotationPin:
     @classmethod
     def from_wire(cls, raw: object) -> AnnotationPin:
         row = _document(raw, "annotation pin")
-        schema = row.get("schema")
+        _exact_fields(
+            row,
+            {
+                "schema",
+                "protocol_id",
+                "protocol_revision_id",
+                "code_sha256",
+                "configuration_digest",
+                "runner_digest",
+                "source_revision",
+            },
+            "annotation pin",
+        )
+        schema = row["schema"]
         if schema != _ANNOTATION_SCHEMA:
             raise ValueError("unsupported annotation protocol schema")
-        source = row.get("source_revision")
+        source = row["source_revision"]
         return cls(
             schema,
-            _text(row.get("protocol_id"), "annotation protocol"),
+            _text(row["protocol_id"], "annotation protocol", max_bytes=128),
             _hex(
-                row.get("protocol_revision_id"),
+                row["protocol_revision_id"],
                 "annotation revision",
                 prefix="anprev_",
                 length=16,
             ),
-            _hex(row.get("code_sha256"), "annotation code"),
+            _hex(row["code_sha256"], "annotation code"),
             _hex(
-                row.get("configuration_digest"),
+                row["configuration_digest"],
                 "annotation configuration",
                 prefix="sha256:",
             ),
-            _hex(row.get("runner_digest"), "annotation runner", prefix="sha256:"),
-            None if source is None else _text(source, "annotation source revision"),
+            _hex(row["runner_digest"], "annotation runner", prefix="sha256:"),
+            None
+            if source is None
+            else _text(source, "annotation source revision", max_bytes=256),
         )
 
 
@@ -381,7 +546,12 @@ class Program:
     @classmethod
     def from_wire(cls, raw: object, *, expected_digest: str | None = None) -> Program:
         row = _document(raw, "program")
-        if row.get("schema") != _PROGRAM_SCHEMA:
+        schema = row.get("schema")
+        if schema == _PROGRAM_SCHEMA:
+            version = 1
+        elif schema == _PROGRAM_SCHEMA_V2:
+            version = 2
+        else:
             raise ValueError("unsupported Hillclimb program schema")
         digest = _hex(row.get("contract_digest"), "program contract", prefix="sha256:")
         if digest != program_digest(row) or (
@@ -392,7 +562,7 @@ class Program:
             _names(row.get("capabilities"), "program capabilities")
         )
         levers = tuple(
-            Lever.from_wire(item)
+            Lever.from_wire(item, version=version)
             for item in _items(row.get("levers"), "program levers")
         )
         if len({lever.id for lever in levers}) != len(levers):
@@ -400,7 +570,7 @@ class Program:
         if len({lever.binding for lever in levers}) != len(levers):
             raise ValueError("program contains conflicting lever bindings")
         sensors = tuple(
-            Sensor.from_wire(item)
+            Sensor.from_wire(item, version=version)
             for item in _items(row.get("sensors"), "program sensors")
         )
         if len({sensor.id for sensor in sensors}) != len(sensors):

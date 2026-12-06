@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import time
 from collections.abc import Iterator, Mapping
@@ -14,16 +17,85 @@ from uuid import UUID, uuid4
 
 import httpx
 
-__all__ = ["Client", "Command", "Event", "HillclimbError", "Run", "launch"]
+from .removed_knobs import ROUNDS_REMOVED_MESSAGE
+
+__all__ = [
+    "Client",
+    "Command",
+    "CommandOutcomeUnknown",
+    "Event",
+    "HillclimbError",
+    "Run",
+    "launch",
+    "post_command",
+]
 
 Json: TypeAlias = Mapping[str, object]
 READ_TIMEOUT_SECONDS = 10.0
+# Transport attempts for one operation id. Every attempt re-sends the same op id, so a
+# commit the daemon made before a timeout is replayed (its original outcome), never doubled.
+COMMAND_TRANSPORT_ATTEMPTS = 3
+# Daemon replies meaning "accepted, outcome unknown" (writer deadline / writer disconnect).
+_OUTCOME_IN_DOUBT_STATUSES = frozenset({503, 504})
 START_TIMEOUT_SECONDS = 15.0
 START_PROBE_SECONDS = 0.5
 
 
 class HillclimbError(RuntimeError):
     """The daemon rejected a request or could not be reached."""
+
+
+class LaunchRefusal(HillclimbError):
+    def __init__(self, code: str, next_action: str, exit_code: int) -> None:
+        super().__init__(f"{code}: {next_action}")
+        self.code = code
+        self.next_action = next_action
+        self.exit_code = exit_code
+
+
+class CommandOutcomeUnknown(HillclimbError):
+    """No response for an operation the daemon may already have committed."""
+
+    def __init__(self, op_id: UUID, cause: object, scope: str = "") -> None:
+        self.op_id = op_id
+        super().__init__(
+            f"operation {op_id}{scope}: outcome unknown ({cause}); "
+            f"the daemon may have applied it. Re-run the same command with --op-id {op_id} "
+            "to read its committed outcome (a replayed op id returns the original result)."
+        )
+
+
+def post_command(
+    http: httpx.Client,
+    route: str,
+    body: Json,
+    op_id: UUID,
+    expected_epoch: Optional[int] = None,
+) -> Json:
+    """POST one operation, retrying transport failures with the same op id."""
+    scope = f" at epoch {expected_epoch}" if expected_epoch is not None else ""
+    failure: Optional[Exception] = None
+    for _ in range(COMMAND_TRANSPORT_ATTEMPTS):
+        try:
+            response = http.request("POST", route, json=body)
+        except httpx.RequestError as error:
+            failure = error
+            continue
+        if response.status_code in _OUTCOME_IN_DOUBT_STATUSES:
+            # The daemon's writer deadline passed or it disconnected: the mutation may
+            # still commit. Not retried here; the caller re-sends the op id to read it.
+            raise CommandOutcomeUnknown(
+                op_id, f"HTTP {response.status_code}: {response.text}", scope
+            )
+        if response.is_error:
+            raise HillclimbError(
+                f"operation {op_id}{scope}: HTTP {response.status_code}: {response.text}"
+            )
+        return response.json()
+    assert failure is not None, "post_command made no attempt"
+    raise CommandOutcomeUnknown(
+        op_id, f"{COMMAND_TRANSPORT_ATTEMPTS} attempts failed: {failure}", scope
+    )
 
 
 class Command(StrEnum):
@@ -42,6 +114,16 @@ class Command(StrEnum):
     CONFIRM_PRICE = "confirm_price"
 
 
+def unix_socket_address(path: Path) -> Path:
+    """Keep the same socket inode addressable under the BSD sockaddr_un limit."""
+    absolute = path.expanduser().resolve()
+    if len(os.fsencode(absolute)) > 103:
+        relative = Path(os.path.relpath(absolute))
+        if len(os.fsencode(relative)) <= 103:
+            return relative
+    return absolute
+
+
 @dataclass(frozen=True, slots=True)
 class Run:
     run_id: UUID
@@ -54,10 +136,17 @@ class Run:
         run_directory = (
             directory if directory is not None else home / "runs" / str(run_id)
         )
+        default_socket = (home / "sockets" / f"{run_id}.sock").resolve()
+        local_socket = (run_directory / "run.sock").resolve()
+        socket_path = (
+            local_socket
+            if (not default_socket.exists() and local_socket.exists())
+            else default_socket
+        )
         return cls(
             run_id,
             run_directory.resolve(),
-            (home / "sockets" / f"{run_id}.sock").resolve(),
+            unix_socket_address(socket_path),
         )
 
 
@@ -92,6 +181,10 @@ class Client:
     def status(self) -> Json:
         return self._json("GET", "/v1/status")
 
+    def stop_daemon(self, run_id: UUID) -> Json:
+        """Ask the local daemon to finish its writer and release its socket."""
+        return self._json("POST", "/v1/daemon/stop", {"run_id": str(run_id)})
+
     def visuals(self) -> Json:
         return self._json("GET", "/v1/visuals")
 
@@ -122,30 +215,37 @@ class Client:
         if command not in commands_with_value and value is not None:
             raise HillclimbError(f"{command} does not take a value")
         identifier = op_id if op_id is not None else uuid4()
-        try:
-            return self._json(
-                "POST",
-                "/v1/commands?enqueue=true" if enqueue else "/v1/commands",
-                {
-                    "schema": "hillclimb.command.v1",
-                    "op_id": str(identifier),
-                    "actor": "human",
-                    "expected_epoch": expected_epoch,
-                    "command": command.value
-                    if value is None
-                    else {command.value: value},
-                },
-            )
-        except HillclimbError as error:
-            scope = f" at epoch {expected_epoch}" if expected_epoch is not None else ""
-            raise HillclimbError(f"operation {identifier}{scope}: {error}") from error
-
-    def slice(self, directory: Path, *, proposal: bool = False, intervention: Optional[Json] = None) -> Json:
-        return self._json(
-            "POST",
-            "/v1/slice",
-            {"directory": str(directory.resolve()), "proposal": proposal, **({"intervention": intervention} if intervention is not None else {})},
+        return post_command(
+            self._http,
+            "/v1/commands?enqueue=true" if enqueue else "/v1/commands",
+            {
+                "schema": "hillclimb.command.v1",
+                "op_id": str(identifier),
+                "actor": "human",
+                "expected_epoch": expected_epoch,
+                "command": command.value if value is None else {command.value: value},
+            },
+            identifier,
+            expected_epoch,
         )
+
+    def slice(
+        self,
+        directory: Path,
+        *,
+        proposal: bool = False,
+        intervention: Optional[Json] = None,
+        at_seq: Optional[int] = None,
+    ) -> Json:
+        payload: dict[str, object] = {
+            "directory": str(directory.resolve()),
+            "proposal": proposal,
+        }
+        if intervention is not None:
+            payload["intervention"] = intervention
+        if at_seq is not None:
+            payload["at_seq"] = at_seq
+        return self._json("POST", "/v1/slice", payload)
 
     def events(self, *, after_seq: int = 0) -> Iterator[Event]:
         for event in self.event_frames(after_seq=after_seq):
@@ -220,6 +320,7 @@ def launch(
     seed: Optional[int] = None,
     config: Optional[Path] = None,
     tick_millis: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Json:
     """Launch a detached Rust daemon and check server readiness before returning."""
     run.socket.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -237,13 +338,62 @@ def launch(
     if algorithm is not None:
         arguments.extend(("--algorithm", algorithm))
     if trials is not None:
-        arguments.extend(("--trials", str(trials)))
+        raise HillclimbError(f"launch(trials=...): {ROUNDS_REMOVED_MESSAGE}")
     if seed is not None:
         arguments.extend(("--seed", str(seed)))
     if config is not None:
         arguments.extend(("--config", str(config.resolve())))
     if tick_millis is not None:
         arguments.extend(("--tick-millis", str(tick_millis)))
+    if mode == "resume":
+        return _spawn(run, arguments, env)
+    # The private, per-run claim serializes launch requests across CLI invocations.
+    # It contains only a digest and survives a client crash or daemon shutdown.
+    request = {"mode": mode, "directory": str(run.directory), "daemon": daemon,
+               "algorithm": algorithm, "seed": seed, "tick_millis": tick_millis, "config": None}
+    if config is not None:
+        with config.open("rb") as stream:
+            request["config"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    fingerprint = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest().encode()
+    claim_flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    descriptor = os.open(run.socket.with_suffix(".launch"), claim_flags, 0o600)
+    with os.fdopen(descriptor, "r+b") as claim:
+        if not stat.S_ISREG(os.fstat(claim.fileno()).st_mode):
+            raise HillclimbError("launch claim must be a private regular file")
+        try:
+            fcntl.flock(claim.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise LaunchRefusal("launch_in_progress", "Retry with the same run ID.", 75) from error
+        previous = claim.read(65)
+        if previous and previous != fingerprint:
+            raise LaunchRefusal("launch_request_conflict", "Use the original request or supply a new run ID.", 2)
+        if previous and run.socket.exists():
+            with Client(run) as client:
+                status = client.status()
+            if status.get("run_id") != str(run.run_id) or status.get("directory") != str(run.directory):
+                raise HillclimbError("active daemon identity differs from the launch claim")
+            return {**status, "glyph_path": None}
+        if previous and (run.directory / "ledger.sqlite").exists():
+            raw = subprocess.check_output(
+                [daemon, "status", "--directory", str(run.directory), "--run-id", str(run.run_id)],
+                stderr=subprocess.PIPE, timeout=READ_TIMEOUT_SECONDS,
+            )
+            status = json.loads(raw)
+            if status.get("run_id") != str(run.run_id):
+                raise HillclimbError("committed run identity differs from the launch claim")
+            if status.get("status") not in {"completed", "cancelled", "failed", "cap_reached", "in_doubt"}:
+                raise LaunchRefusal("daemon_stopped", "Resume the existing run to continue it.", 75)
+            return {**status, "directory": str(run.directory), "glyph_path": None}
+        if not previous:
+            if run.socket.exists() or (run.directory / "ledger.sqlite").exists():
+                raise LaunchRefusal("launch_identity_unknown", "Inspect the existing run with status.", 75)
+            claim.write(fingerprint)
+            claim.flush()
+            os.fsync(claim.fileno())
+        return {**_spawn(run, arguments, env), "glyph_path": None}
+
+
+def _spawn(run: Run, arguments: list[str], env: Optional[Mapping[str, str]]) -> Json:
     log_path = run.socket.with_suffix(".log")
     try:
         descriptor = os.open(
@@ -257,9 +407,10 @@ def launch(
                 stderr=log,
                 start_new_session=True,
                 close_fds=True,
+                env=env,
             )
     except OSError as error:
-        raise HillclimbError(f"could not execute {daemon}: {error}") from error
+        raise HillclimbError(f"could not execute {arguments[0]}: {error}") from error
 
     deadline = time.monotonic() + START_TIMEOUT_SECONDS
     with Client(run, timeout=START_PROBE_SECONDS) as client:

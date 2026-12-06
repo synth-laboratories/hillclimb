@@ -78,8 +78,6 @@ jobs:
         run: |
           python3 scripts/verify_publish.py --assets artifacts/publish --tag "$RELEASE_TAG" --channel "$CHANNEL" --manifest-sha256 "$MANIFEST_SHA256" --check-git --github-output "$GITHUB_OUTPUT"
       - name: Sign the selected wheel with the workflow identity
-        env:
-          WHEEL: ${{ steps.verify.outputs.filename }}
         run: |
           uv venv --python python3 .venv/publish
           uv pip install --python .venv/publish/bin/python 'pypi-attestations==0.0.30' 'sigstore>=4.5.1,<5' 'certifi>=2026.10.19'
@@ -90,13 +88,19 @@ jobs:
           assert ver("certifi") >= (2026, 10, 19), version("certifi")
           assert ver("sigstore") >= (4, 5, 1), version("sigstore")
           PY
-          .venv/publish/bin/python -m pypi_attestations sign "artifacts/publish/$WHEEL"
+          for wheel in artifacts/publish/*.whl; do
+            .venv/publish/bin/python -m pypi_attestations sign "$wheel"
+          done
           .venv/publish/bin/python scripts/verify_attestation.py --assets artifacts/publish --tag "$RELEASE_TAG" --channel "$CHANNEL" --manifest-sha256 "$MANIFEST_SHA256"
       - name: Publish the verified bytes with PyPI OIDC
-        env:
-          WHEEL: ${{ steps.verify.outputs.filename }}
         run: |
-          uv publish --trusted-publishing always --keyring-provider disabled --publish-url https://upload.pypi.org/legacy/ --check-url https://pypi.org/simple/ "artifacts/publish/$WHEEL" "artifacts/publish/$WHEEL.publish.attestation"
+          python3 scripts/verify_publish.py --assets artifacts/publish --tag "$RELEASE_TAG" --channel "$CHANNEL" --manifest-sha256 "$MANIFEST_SHA256" --check-git
+          .venv/publish/bin/python scripts/verify_attestation.py --assets artifacts/publish --tag "$RELEASE_TAG" --channel "$CHANNEL" --manifest-sha256 "$MANIFEST_SHA256"
+          uploads=()
+          for wheel in artifacts/publish/*.whl; do
+            uploads+=("$wheel" "$wheel.publish.attestation")
+          done
+          uv publish --trusted-publishing always --keyring-provider disabled --publish-url https://upload.pypi.org/legacy/ --check-url https://pypi.org/simple/ "${uploads[@]}"
       - name: Verify published registry digest
         run: |
           python3 scripts/verify_publish.py --assets artifacts/publish --tag "$RELEASE_TAG" --channel "$CHANNEL" --manifest-sha256 "$MANIFEST_SHA256" --check-git --registry
@@ -112,4 +116,5 @@ jobs:
             artifacts/publish/cohort.json
             artifacts/publish/*.publish.attestation
             artifacts/publish/registry-provenance.json
+            artifacts/publish/*.whl.provenance.json
           retention-days: 3
