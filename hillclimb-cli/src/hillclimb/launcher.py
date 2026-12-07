@@ -39,7 +39,7 @@ class AlgorithmNotShipped(HillclimbError):
         self.code = "algorithm_not_shipped"
         self.algorithm = algorithm
         self.planned_release = "0.3.0" if algorithm in ("autoresearch", "autoresearch-swarms") else None
-        detail = f"{algorithm} is unavailable in Hillclimb 0.2.1"
+        detail = f"{algorithm} is unavailable in Hillclimb 0.2.2"
         if self.planned_release:
             detail += f" (planned for {self.planned_release})"
         super().__init__(detail)

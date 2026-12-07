@@ -99,7 +99,7 @@ def collect_capabilities(
     try:
         cli_version = importlib.metadata.version("synth-hillclimb")
     except importlib.metadata.PackageNotFoundError:
-        cli_version = "0.2.1"
+        cli_version = "0.2.2"
 
     source = launcher.local_source()
     registry: Optional[dict[str, object]] = None

@@ -85,10 +85,23 @@ def apply_cli_v2_overrides(req: RunRequest, arguments: argparse.Namespace) -> Ru
     return out
 
 
+CRAFTAX_WALL_RUN_KEY_PREFIX = "run_"
+
+
+def craftax_wall_run_key(run_id: UUID) -> str:
+    """The daemon's wall-policy run key: `run_`-prefixed, derived from the bare UUIDv7 run id."""
+    return f"{CRAFTAX_WALL_RUN_KEY_PREFIX}{run_id}"
+
+
 def _bind_craftax_wall_limit(campaign: dict, run: Run, wall_seconds: int) -> None:
-    """Keep the approved wall limit available to the detached daemon."""
+    """Keep the approved wall limit available to the detached daemon.
+
+    The daemon refuses a policy whose `run_key` lacks the `run_` prefix and looks the deadline
+    up by `(run_key, native_run_id)`, where `native_run_id` is the campaign's bare UUIDv7.
+    """
     run.directory.parent.mkdir(parents=True, exist_ok=True)
     identity = campaign["run_id"]
+    run_key = craftax_wall_run_key(UUID(identity))
     database = run.directory.parent / f".craftax-wall-{identity}.sqlite"
     try:
         descriptor = os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -106,7 +119,7 @@ def _bind_craftax_wall_limit(campaign: dict, run: Run, wall_seconds: int) -> Non
             deadline_ms = time.time_ns() // 1_000_000 + wall_seconds * 1000
             connection.execute(
                 "INSERT INTO native_gateway_wall_deadlines VALUES (?, ?, ?)",
-                (identity, identity, deadline_ms),
+                (run_key, identity, deadline_ms),
             )
     except sqlite3.Error as error:
         database.unlink(missing_ok=True)
@@ -114,7 +127,7 @@ def _bind_craftax_wall_limit(campaign: dict, run: Run, wall_seconds: int) -> Non
     finally:
         if connection is not None:
             connection.close()
-    campaign["gateway_wall_policy"] = {"database": str(database.resolve()), "run_key": identity}
+    campaign["gateway_wall_policy"] = {"database": str(database.resolve()), "run_key": run_key}
 
 
 def execute_v2_run(

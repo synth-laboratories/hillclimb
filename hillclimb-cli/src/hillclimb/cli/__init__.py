@@ -78,7 +78,7 @@ def main() -> None:
         if json_requested:
             print(json.dumps({"schema_version": "hillclimb.cli.algorithm-refusal.v1",
                               "error": {"code": error.code, "algorithm": error.algorithm,
-                                        "release": "0.2.1", "planned_release": error.planned_release,
+                                        "release": "0.2.2", "planned_release": error.planned_release,
                                         "next_action": "Use an optimizer listed by hillclimb algorithms --json."},
                               "exit_code": 2}), file=sys.stderr)
         else:

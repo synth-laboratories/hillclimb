@@ -175,7 +175,29 @@ def compile_native_craftax(plan, run_id: UUID | str | None, daemon: str) -> dict
             ("requests_per_minute", plan.requests_per_minute_max),
             ("tokens_per_minute", plan.tokens_per_minute_max),
         ):
-            queue[key] = min(queue[key], cap)
-            queue[f"proposer_{key}"] = min(queue[f"proposer_{key}"], cap)
+            cap_queue_lane(queue, key, cap)
     campaign["run_id"] = str(UUID(str(run_id)))
     return campaign
+
+
+QUEUE_LANES_MIN = 2  # one unit each for the proposer and rollout lanes
+
+
+def cap_queue_lane(queue: dict, key: str, cap: int) -> None:
+    """Cap one queue rate at the approved limit and keep capacity in both daemon lanes.
+
+    The daemon reserves `proposer_<key>` of `<key>` for the proposer and gives rollouts the
+    rest; it refuses limits unless `1 <= proposer_<key> < <key>`. Capping both to the same
+    value leaves the rollout lane empty, so keep the daemon's rollout share (at most all but
+    one unit of the capped total) and give the proposer what remains.
+    """
+    total = queue[key]
+    proposer_key = f"proposer_{key}"
+    capped = min(total, cap)
+    if capped < QUEUE_LANES_MIN:
+        raise OptimizerConfigError(
+            f"Approved {key} limit {cap} leaves no capacity for both proposer and rollout lanes"
+        )
+    rollout = min(total - queue[proposer_key], capped - 1)
+    queue[key] = capped
+    queue[proposer_key] = capped - rollout

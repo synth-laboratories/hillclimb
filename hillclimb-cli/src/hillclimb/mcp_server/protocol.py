@@ -282,7 +282,7 @@ class McpServer(_SessionWatcherMixin, _ToolsMixin):
                     "prompts": {"listChanged": False},
                     "logging": {},
                 },
-                "serverInfo": {"name": "hillclimb-mcp", "version": "0.2.1"},
+                "serverInfo": {"name": "hillclimb-mcp", "version": "0.2.2"},
                 "instructions": MCP_SERVER_INSTRUCTIONS,
             }
         if method == "ping":
