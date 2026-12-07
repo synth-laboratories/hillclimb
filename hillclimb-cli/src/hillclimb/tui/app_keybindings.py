@@ -92,6 +92,12 @@ def register_core_keybindings(ctx: TuiSessionContext) -> tuple[Any, Any]:
     runs_pane = ctx.runs_pane
     board_pane = ctx.board_pane
 
+    @keys.add("c-t")
+    def toggle_tool_details(event: Any) -> None:
+        ctx.show_tool_details = not ctx.show_tool_details
+        log.set_entries(ctx.visible_transcript())
+        event.app.invalidate()
+
     @keys.add("f8")
     def copy_reply(event: Any) -> None:
         if not ctx.pi_autoresearch:

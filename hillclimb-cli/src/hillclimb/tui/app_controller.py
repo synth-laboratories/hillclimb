@@ -53,6 +53,7 @@ from ..visuals import (
     write_visuals,
 )
 from .candidates import CraftaxDetails, render_candidates_lines
+from .research import render_research_lines
 from .presentation_model import PinnedCard, render_pinned_cards_panel
 from .stream_protocol import (
     SseFrame,
@@ -491,8 +492,9 @@ class TuiController:
 
             log = render_research_log_lines(obs, width=width)
             if obs.requires_public_episode_count or is_swarm_findings_run(obs):
+                research = [*render_research_lines(obs, width=width), Text("")] if obs.research else []
                 return [
-                    *([*render_research_lines(obs, width=width), Text("")] if obs.research else []),
+                    *research,
                     *render_candidates_lines(obs, width=width, details=self.candidate_details),
                     Text(""),
                     *log,

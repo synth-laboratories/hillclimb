@@ -8,7 +8,7 @@ import sys
 import tomllib
 
 from ..client import HillclimbError, LaunchRefusal, launch
-from ..logs import ExitCode, PreflightError
+from ..logs import PREFLIGHT_JSON_EXIT_CODES, ExitCode, PreflightCode, PreflightError
 from .commands import (
     _control_value,
     _discover_single_run,
@@ -45,6 +45,12 @@ from ..synth_auth import SynthAuthError
 
 __all__ = ["main"]
 
+_PREFLIGHT_NEXT_ACTIONS = {
+    PreflightCode.RUN_ID_NOT_UUIDV7: "Pass a UUIDv7 run ID, or omit --run-id.",
+    PreflightCode.SHOAL_ORIGIN_UNKNOWN: "Set shoal to 'production' or 'staging' in the native_craftax recipe.",
+    PreflightCode.SHOAL_GRANT_MISSING: "Export a scoped Shoal grant for the selected deployment in SHOAL_API_KEY.",
+}
+
 
 def main() -> None:
     argv = sys.argv[1:]
@@ -72,7 +78,7 @@ def main() -> None:
         if json_requested:
             print(json.dumps({"schema_version": "hillclimb.cli.algorithm-refusal.v1",
                               "error": {"code": error.code, "algorithm": error.algorithm,
-                                        "release": "0.2.0", "planned_release": error.planned_release,
+                                        "release": "0.2.1", "planned_release": error.planned_release,
                                         "next_action": "Use an optimizer listed by hillclimb algorithms --json."},
                               "exit_code": 2}), file=sys.stderr)
         else:
@@ -107,11 +113,14 @@ def main() -> None:
             print(f"hillclimb: {error}", file=sys.stderr)
         raise SystemExit(code) from error
     except (PreflightError, ValueError, tomllib.TOMLDecodeError) as error:
-        code = 2 if json_requested else int(ExitCode.PREFLIGHT_ERROR)
+        preflight = error.code if isinstance(error, PreflightError) else PreflightCode.INVALID_REQUEST
+        code = PREFLIGHT_JSON_EXIT_CODES[preflight] if json_requested else int(ExitCode.PREFLIGHT_ERROR)
         if json_requested:
             print(json.dumps({"schema_version": f"hillclimb.cli.{operation}.v1",
-                              "error": {"code": "invalid_request",
-                                        "next_action": f"Check hillclimb {operation} --help and the request file."},
+                              "error": {"code": preflight.value, "cause": str(error),
+                                        "next_action": _PREFLIGHT_NEXT_ACTIONS.get(
+                                            preflight,
+                                            f"Check hillclimb {operation} --help and the request file.")},
                               "exit_code": code}), file=sys.stderr)
         else:
             print(f"hillclimb: {error}", file=sys.stderr)

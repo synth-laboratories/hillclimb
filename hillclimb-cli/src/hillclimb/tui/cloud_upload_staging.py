@@ -26,6 +26,7 @@ __all__ = [
     "DEFAULT_EXCLUDES",
     "ExcludedCloudPathError",
     "FILE_MAX_BYTES",
+    "HARBOR_OCI_MAX_BYTES",
     "INLINE_CONTENT_MAX_BYTES",
     "LAUNCH_MAX_BYTES",
     "LAUNCH_MAX_FILES",
@@ -39,6 +40,7 @@ __all__ = [
 
 FILE_MAX_BYTES = 16 * 1024 * 1024  # 16 MiB
 LAUNCH_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB
+HARBOR_OCI_MAX_BYTES = 512 * 1024 * 1024
 LAUNCH_MAX_FILES = 10_000
 INLINE_CONTENT_MAX_BYTES = 32 * 1024  # 32 KiB
 
@@ -352,15 +354,24 @@ def _append_staged_file(
     relative_path: str,
     absolute_path: Path,
     total_bytes: int,
+    image_prefix: Optional[str] = None,
+    image_bytes: list[int] | None = None,
 ) -> int:
+    """Stage one file; OCI layout bytes under ``image_prefix`` count against their own limit."""
     size, digest = _hash_regular_file_nofollow(absolute_path)
-    new_total = total_bytes + size
     if len(staged) >= LAUNCH_MAX_FILES:
         raise ValueError(f"Bundle exceeds maximum file count ({LAUNCH_MAX_FILES})")
-    if new_total > LAUNCH_MAX_BYTES:
-        raise ValueError(
-            f"Bundle exceeds maximum aggregate upload size ({LAUNCH_MAX_BYTES} bytes / 64 MiB)"
-        )
+    new_total = total_bytes
+    if image_prefix and image_bytes is not None and relative_path.startswith(image_prefix):
+        image_bytes[0] += size
+        if image_bytes[0] > HARBOR_OCI_MAX_BYTES:
+            raise ValueError(f"OCI layout exceeds its {HARBOR_OCI_MAX_BYTES}-byte upload limit")
+    else:
+        new_total = total_bytes + size
+        if new_total > LAUNCH_MAX_BYTES:
+            raise ValueError(
+                f"Bundle exceeds maximum aggregate upload size ({LAUNCH_MAX_BYTES} bytes / 64 MiB)"
+            )
     staged.append(
         StagedFile(
             relative_path=relative_path,
@@ -380,6 +391,7 @@ def stage_cloud_bundle(
     files: Optional[Sequence[str]] = None,
     exclude: Sequence[str] = DEFAULT_EXCLUDES,
     require_dockerfile: bool = False,
+    base_image_layout: Optional[str] = None,
 ) -> StagedBundle:
     """Validate and SHA-256 hash a local file or directory for Cloud Swarms upload."""
     raw_input = Path(path).expanduser()
@@ -398,6 +410,8 @@ def stage_cloud_bundle(
     staged: list[StagedFile] = []
     skipped_excluded = 0
     total_bytes = 0
+    image_bytes = [0]
+    image_prefix = _validate_canonical_relative_path(base_image_layout) + "/" if base_image_layout else None
 
     if target.is_file():
         if files:
@@ -447,6 +461,8 @@ def stage_cloud_bundle(
                     relative_path=rel,
                     absolute_path=resolved_cand,
                     total_bytes=total_bytes,
+                    image_prefix=image_prefix,
+                    image_bytes=image_bytes,
                 )
         else:
             stack: list[tuple[Path, str]] = [(root_dir, "")]
@@ -470,6 +486,8 @@ def stage_cloud_bundle(
                             relative_path=canon,
                             absolute_path=Path(entry.path),
                             total_bytes=total_bytes,
+                            image_prefix=image_prefix,
+                            image_bytes=image_bytes,
                         )
                     else:
                         raise ValueError(
@@ -507,7 +525,7 @@ def stage_cloud_bundle(
         root=root_dir,
         manifest_digest=manifest_digest,
         files=tuple(staged),
-        total_bytes=total_bytes,
+        total_bytes=total_bytes + image_bytes[0],
         has_dockerfile=has_dockerfile,
         skipped_excluded=skipped_excluded,
     )

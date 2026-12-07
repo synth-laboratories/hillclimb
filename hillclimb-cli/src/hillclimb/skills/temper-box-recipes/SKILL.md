@@ -23,6 +23,8 @@ Every box with `wake_agent` enabled **must** enforce `cooldown_seconds >= 15` (`
 
 ## 2. Live Visual Panels (`render_panel`)
 
+Use the `temper-panel-visuals` skill for fleet layouts, terminal observations, live edits, and render verification.
+
 | Template | Params | Output |
 | --- | --- | --- |
 | `metric_sparkline` | `{"max_points": 24, "metric": null}` | Live Unicode sparkline (`▁▂▃▄▅▆▇█`) of scored experiments with best/latest summary. |

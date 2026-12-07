@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from typing import Any
 
@@ -19,13 +21,9 @@ PLATFORM_TAGS: dict[tuple[str, str], str] = {
 }
 
 DAEMON_BINARY_ENV = "HILLCLIMB_DAEMON_BINARY"
+PLATFORM_TAG_ENV = "HILLCLIMB_PLATFORM_TAG"
 SOURCE_COMMIT_ENV = "HILLCLIMB_SOURCE_COMMIT"
-NATIVE_MEMBER = "hillclimb/native/hillclimb-daemon"
 NOTICE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt", "PROVENANCE.md")
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def _verify_optional_receipt(
@@ -69,33 +67,76 @@ def _verify_optional_receipt(
     return receipt
 
 
-def _git_provenance(repo: Path, receipt: dict[str, Any]) -> tuple[str, bool, dict[str, str], str]:
-    probe = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if probe.returncode == 0 and probe.stdout.strip() == "true":
+def _git_provenance(repo: Path, receipt: dict[str, Any]) -> tuple[str, bool]:
+    try:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        probe = None
+    if probe is not None and probe.returncode == 0 and probe.stdout.strip() == "true":
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
         dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True).strip())
-        raw_names = subprocess.check_output(
-            ["git", "ls-tree", "-r", "--name-only", "-z", commit],
-            cwd=repo,
-        ).decode("utf-8").rstrip("\0")
-        names = raw_names.split("\0") if raw_names else []
-        source_files: dict[str, str] = {}
-        for name in sorted(names):
-            blob = subprocess.check_output(["git", "show", f"{commit}:{name}"], cwd=repo)
-            source_files[name] = _sha256_bytes(blob)
-        source_files_sha256 = _sha256_bytes(
-            json.dumps(source_files, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        )
-        return commit, dirty, source_files, source_files_sha256
+        return commit, dirty
 
     fallback_commit = os.environ.get(SOURCE_COMMIT_ENV) or receipt.get("sourceCommit") or "unavailable"
-    return str(fallback_commit), False, {}, _sha256_bytes(b"{}")
+    return str(fallback_commit), False
+
+
+def _verify_release_provenance(
+    repo: Path, receipt: dict[str, Any], commit: str, dirty: bool, version: str, tag: str,
+) -> str:
+    if not receipt:
+        raise RuntimeError("Release wheels require a native .build.json receipt")
+    if dirty or not (repo / ".git").exists():
+        raise RuntimeError("Release wheels require a clean Git checkout")
+    if receipt.get("sourceCommit") != commit:
+        raise RuntimeError("Native receipt sourceCommit disagrees with the checkout")
+    if receipt.get("version") != version or receipt.get("platform") != tag:
+        raise RuntimeError("Native receipt must pin the release version and platform")
+    source_files = subprocess.check_output(["git", "ls-tree", "-rz", "--full-tree", commit], cwd=repo)
+    digest = hashlib.sha256(source_files).hexdigest()
+    if receipt.get("sourceFilesSha256") != digest:
+        raise RuntimeError("Native receipt sourceFilesSha256 disagrees with the tracked source tree")
+    return digest
+
+
+def _verify_linux_abi(binary: Path, tag: str) -> None:
+    match = re.fullmatch(r"manylinux_(\d+)_(\d+)_(x86_64|aarch64)", tag)
+    if match is None:
+        return
+    max_glibc = (int(match.group(1)), int(match.group(2)))
+    try:
+        headers = subprocess.check_output(
+            ["readelf", "--file-header", "--version-info", str(binary)],
+            text=True, env={**os.environ, "LC_ALL": "C"}, stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError("Linux release wheels require readelf and an inspectable ELF daemon") from error
+    machine = "AArch64" if tag.endswith("aarch64") else "Advanced Micro Devices X86-64"
+    if re.search(r"^\s*Machine:\s+" + re.escape(machine) + r"\s*$", headers, re.M) is None:
+        raise RuntimeError(f"Native daemon architecture disagrees with {tag}")
+    versions = re.findall(r"\bName: GLIBC_(\d+)\.(\d+)", headers)
+    if "Name: GLIBC_PRIVATE" in headers or any((int(major), int(minor)) > max_glibc for major, minor in versions):
+        raise RuntimeError(f"Native daemon requires GLIBC symbols newer than the {tag} ABI")
+
+
+def _verify_macos_abi(binary: Path, tag: str) -> None:
+    if tag != "macosx_11_0_arm64":
+        return
+    try:
+        load_commands = subprocess.check_output(
+            ["otool", "-arch", "arm64", "-l", str(binary)], text=True, stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError("macOS release wheels require otool and an arm64 Mach-O daemon") from error
+    match = re.search(r"^\s*minos (\d+)\.(\d+)(?:\.(\d+))?\s*$", load_commands, re.M)
+    if match is None or tuple(int(part or 0) for part in match.groups()) > (11, 0, 0):
+        raise RuntimeError("Native daemon deployment target disagrees with macosx_11_0_arm64")
 
 
 class NativeHook(BuildHookInterface):
@@ -122,8 +163,15 @@ class NativeHook(BuildHookInterface):
         if host not in PLATFORM_TAGS:
             raise RuntimeError(f"Unqualified wheel platform: {host}")
         target_tag = PLATFORM_TAGS[host]
+        configured_tag = os.environ.get(PLATFORM_TAG_ENV, "").strip()
+        if configured_tag:
+            expected_arch = "arm64" if host == ("Darwin", "arm64") else host[1]
+            expected_prefix = "macosx_" if host[0] == "Darwin" else "manylinux_"
+            if not (configured_tag.startswith(expected_prefix) and configured_tag.endswith(f"_{expected_arch}")):
+                raise RuntimeError(f"{PLATFORM_TAG_ENV} {configured_tag!r} disagrees with host {host}")
+            target_tag = configured_tag
 
-        binary_sha256 = _sha256_bytes(binary.read_bytes())
+        binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
         receipt = _verify_optional_receipt(
             binary,
             binary_sha256,
@@ -133,25 +181,48 @@ class NativeHook(BuildHookInterface):
 
         root = Path(self.root).resolve()
         repo = root.parent if (root.parent / ".git").exists() else root
-        source_commit, source_dirty, source_files, source_files_sha256 = _git_provenance(repo, receipt)
+        source_commit, source_dirty = _git_provenance(repo, receipt)
 
-        scratch = root / ".build"
-        scratch.mkdir(parents=True, exist_ok=True)
-        manifest_path = scratch / "manifest.json"
         manifest_payload: dict[str, Any] = {
             "version": self.metadata.version,
             "sha256": binary_sha256,
-            "nativeMember": NATIVE_MEMBER,
             "sourceCommit": source_commit,
             "sourceDirty": source_dirty,
-            "sourceFiles": source_files,
-            "sourceFilesSha256": source_files_sha256,
             "platform": target_tag,
         }
+        channel = os.environ.get("HILLCLIMB_BUILD_CHANNEL", "").strip().lower()
+        if channel:
+            if channel not in {"dev", "nightly", "release"}:
+                raise RuntimeError(f"Unsupported HILLCLIMB_BUILD_CHANNEL: {channel!r}")
+            manifest_payload["channel"] = channel
+        if channel == "release":
+            manifest_payload["sourceFilesSha256"] = _verify_release_provenance(
+                repo, receipt, source_commit, source_dirty, self.metadata.version, target_tag,
+            )
+            _verify_linux_abi(binary.resolve(), target_tag)
+            _verify_macos_abi(binary.resolve(), target_tag)
+            if self.metadata.version.startswith("0.2."):
+                capabilities = json.loads(subprocess.check_output(
+                    [str(binary.resolve()), "capabilities"], timeout=10,
+                ))
+                if capabilities.get("algorithms") != ["gepa"]:
+                    raise RuntimeError(f"Hillclimb {self.metadata.version} requires the GEPA-only native build")
+                manifest_payload["algorithms"] = capabilities["algorithms"]
+                helper = binary.with_name("hillclimb-self-trial-mcp")
+                _verify_linux_abi(helper.resolve(), target_tag)
+                _verify_macos_abi(helper.resolve(), target_tag)
+                with helper.open("rb") as stream:
+                    helper_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if helper_digest != receipt.get("self_trial_sha256"):
+                    raise RuntimeError("Native self-trial MCP helper disagrees with its build receipt")
+                manifest_payload["self_trial_sha256"] = helper_digest
+                build_data.setdefault("force_include", {})[str(helper)] = "hillclimb/native/" + helper.name
         kernel_inputs = receipt.get("kernel_inputs")
         if isinstance(kernel_inputs, dict) and isinstance(kernel_inputs.get("sha256"), str):
             manifest_payload["kernelInputsSha256"] = kernel_inputs["sha256"]
 
+        self._manifest_dir = TemporaryDirectory(prefix="hillclimb-wheel-")
+        manifest_path = Path(self._manifest_dir.name) / "manifest.json"
         manifest_path.write_text(
             json.dumps(manifest_payload, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -160,10 +231,15 @@ class NativeHook(BuildHookInterface):
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{target_tag}"
         force_include = build_data.setdefault("force_include", {})
-        force_include[str(binary.resolve())] = NATIVE_MEMBER
+        force_include[str(binary.resolve())] = "hillclimb/native/hillclimb-daemon"
         force_include[str(manifest_path)] = "hillclimb/native/manifest.json"
         for notice_name in NOTICE_FILES:
             for candidate in (repo / notice_name, repo / "docs" / notice_name):
                 if candidate.is_file():
                     force_include[str(candidate)] = f"hillclimb/notices/{notice_name}"
                     break
+
+    def finalize(self, version: str, build_data: dict[str, Any], artifact_path: str) -> None:
+        manifest_dir = getattr(self, "_manifest_dir", None)
+        if manifest_dir is not None:
+            manifest_dir.cleanup()

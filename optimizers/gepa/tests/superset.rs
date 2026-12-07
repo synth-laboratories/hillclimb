@@ -132,12 +132,15 @@ fn epoch_shuffled_sampler_covers_entire_trainset_before_repeating() -> Result<()
 #[test]
 fn lca_merge_proposer_passes_verified_ancestor_to_system_aware_merger() -> Result<(), String> {
     let mut cfg = base_config();
-    cfg.iterations = 4;
+    cfg.iterations = 3;
+    // The merge gate scores only training rows measured on both siblings.
+    cfg.train.truncate(cfg.minibatch);
     cfg.options = json!({
         "prompt_lever": "comp_a",
         "prompt_levers": ["comp_a", "comp_b"],
         "component_selector": "round_robin",
         "minibatch_sampler": "epoch_shuffled",
+        "parent_selector": "current_best",
         "auto_merge": true,
         "lca_merge": true,
         "merge_every": 3,
@@ -149,8 +152,8 @@ fn lca_merge_proposer_passes_verified_ancestor_to_system_aware_merger() -> Resul
     for _ in 0..120 {
         match controller.next()? {
             EffectIntent::Trial(req) => {
-                // Seed leads val-1 and val-2 so gen 2 still branches from seed (creating two
-                // true sibling specialists branch-a and branch-b whose LCA is "seed").
+                // Validation sums select seed (1.4) over branch-a (1.2) for the second
+                // mutation, then branch-b (2.1) for the complementary merge.
                 let score = match (req.split, req.policy_id.as_str(), req.task_id.as_str()) {
                     (Split::ValPareto, "seed", "val-0") => 0.2,
                     (Split::ValPareto, "seed", _) => 0.6,
@@ -170,8 +173,12 @@ fn lca_merge_proposer_passes_verified_ancestor_to_system_aware_merger() -> Resul
             }
             EffectIntent::RoleTurn(spec) => {
                 if spec.role == Role::SystemAwareMerger {
+                    assert_eq!(spec.policy_id, "branch-b");
+                    assert_eq!(spec.input["merge_partner"], "branch-a");
                     assert_eq!(spec.input["merge_ancestor"], "seed");
                     saw_lca_merge = true;
+                } else {
+                    assert_eq!(spec.policy_id, "seed", "both mutations must be siblings");
                 }
                 controller.apply(Fact::RoleTurn(RoleTurnReceipt {
                     output: synthetic_role(&spec)?,

@@ -39,7 +39,7 @@ class AlgorithmNotShipped(HillclimbError):
         self.code = "algorithm_not_shipped"
         self.algorithm = algorithm
         self.planned_release = "0.3.0" if algorithm in ("autoresearch", "autoresearch-swarms") else None
-        detail = f"{algorithm} is unavailable in Hillclimb 0.2.0"
+        detail = f"{algorithm} is unavailable in Hillclimb 0.2.1"
         if self.planned_release:
             detail += f" (planned for {self.planned_release})"
         super().__init__(detail)
@@ -51,7 +51,7 @@ def _gepa_release() -> bool:
         release = json.loads(manifest.read_bytes())
     except FileNotFoundError:
         return False
-    return release.get("channel") == "release" and release.get("version") == "0.2.0"
+    return release.get("channel") == "release" and str(release.get("version", "")).startswith("0.2.")
 
 
 GEPA_RELEASE = _gepa_release()

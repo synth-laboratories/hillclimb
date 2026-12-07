@@ -30,6 +30,7 @@ from ..tui_sources import (
 )
 from ..tui_synth_v1 import SynthV1FleetDirectory, SynthV1RunSource
 from . import mcp_bridge as mcp_bridge_mod
+from .app_operator_streams import build_stream_panel_operator, capture_stream_panel, reload_temper_panel
 from .app_context import TuiSessionContext
 from .app_panels import (
     close_panel,
@@ -144,7 +145,7 @@ def switch_to_run_id(ctx: TuiSessionContext, target_run_id: str) -> dict[str, An
         ctx.controller.show_runs = False
         if switched_source:
             if ctx.log is not None:
-                ctx.log.set_entries(ctx.transcript)
+                ctx.log.set_entries(ctx.visible_transcript())
             ctx.abort_active_stream()
             if ctx.pi_autoresearch:
                 try:
@@ -222,7 +223,11 @@ def get_client_state(ctx: TuiSessionContext) -> dict[str, Any]:
         "presentation_mode": "rex" if ctx.rex_panels is not None else "embedded",
         "workspace": str(ctx.workspace),
         "synth_config_path": str(get_synth_config_path()),
-        "providers": list_provider_statuses(active_provider=active_p),
+        "providers": [
+            provider
+            for provider in list_provider_statuses(active_provider=active_p)
+            if provider["provider"] == "codex"
+        ],
         "pinned_skills": list(ctx.mcp_bridge.skill_registry.pinned_skills()),
         "layout": get_layout(ctx) if ctx.pi_autoresearch else None,
         "native_panels": [
@@ -236,9 +241,12 @@ def get_client_state(ctx: TuiSessionContext) -> dict[str, Any]:
 
 def get_rendered_panels(ctx: TuiSessionContext) -> dict[str, Any]:
     size = ctx.app.output.get_size() if ctx.app is not None else None
+    right_text = ctx.last_rendered_text.get("right", "")
+    if ctx.pi_layout.right_special_tab == "stream_panel" and ctx.embedded_stream_panel is not None:
+        right_text = capture_stream_panel(ctx, ctx.embedded_stream_panel.panel_id)["text"]
     return {
         "ledger": ctx.last_rendered_text.get(ctx.pi_layout.top_tab, ""),
-        "right": ctx.last_rendered_text.get("right", ""),
+        "right": right_text,
         "right_bottom": ctx.last_rendered_text.get("right_bottom", ""),
         "boxes": ctx.last_rendered_text.get("boxes", ""),
         "chat": ctx.log.text,
@@ -567,6 +575,9 @@ def build_mcp_bridge(ctx: TuiSessionContext) -> Any:
         set_filter=lambda opt: set_filter_hook(ctx, opt),
         refresh_fleet=ctx.controller.refresh_fleet,
         get_rendered_panels=lambda: get_rendered_panels(ctx),
+        on_fleet_temper_boxes_changed=lambda: ctx.schedule_ui(ctx.preview_wake.set),
+        reload_temper_panel=(lambda: reload_temper_panel(ctx)) if ctx.pi_autoresearch else None,
+        stream_panel_operator=build_stream_panel_operator(ctx),
         get_layout=lambda: get_layout(ctx),
         set_layout=lambda spec: set_layout(ctx, spec),
         manage_layout_preset=lambda args: manage_layout_preset(ctx, args),

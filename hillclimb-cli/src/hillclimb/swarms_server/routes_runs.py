@@ -176,6 +176,12 @@ def build_runs_router(
                 detail="Use an authenticated gateway or the owner's private Unix socket",
             )
 
+    @router.post("/v1/runs/preflight")
+    async def preflight_run(request: Request) -> JSONResponse:
+        body = await _read_json_object(request)
+        report = await asyncio.to_thread(manager.preflight_run, body)
+        return _json_response(200, report)
+
     @router.post("/v1/runs")
     async def create_run(request: Request) -> JSONResponse:
         body = await _read_json_object(request)

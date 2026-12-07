@@ -15,6 +15,7 @@ from uuid import UUID
 from .. import launcher
 from ..client import HillclimbError, Run
 from ..logs import validate_daemon_url
+from ..run_id_errors import InvalidRunIdError
 from .agent_slot import serve_agent_slot_stdio
 from .capabilities import MCP_PROTOCOL_VERSION, _SUPPORTED_PROTOCOL_VERSIONS
 from .gateway import GatewayReader
@@ -281,7 +282,7 @@ class McpServer(_SessionWatcherMixin, _ToolsMixin):
                     "prompts": {"listChanged": False},
                     "logging": {},
                 },
-                "serverInfo": {"name": "hillclimb-mcp", "version": "0.2.0"},
+                "serverInfo": {"name": "hillclimb-mcp", "version": "0.2.1"},
                 "instructions": MCP_SERVER_INSTRUCTIONS,
             }
         if method == "ping":
@@ -310,6 +311,13 @@ class McpServer(_SessionWatcherMixin, _ToolsMixin):
                     payload = self._call_tool(name, arguments, meta=meta)
             except _JsonRpcError:
                 raise
+            except InvalidRunIdError as error:
+                typed = {"error": error.to_error()}
+                return {
+                    "content": [{"type": "text", "text": json.dumps(typed)}],
+                    "structuredContent": typed,
+                    "isError": True,
+                }
             except (HillclimbError, ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
                 return {
                     "content": [{"type": "text", "text": json.dumps({"error": str(error)})}],

@@ -125,7 +125,14 @@ def plan_run(
                     code="conflicting_constraints",
                     field="execution_override.topology",
                 )
-            topo_inst = get_topology(ov.topology)
+            try:
+                topo_inst = get_topology(ov.topology)
+            except ValueError as exc:
+                raise RequestRefusalError(
+                    str(exc),
+                    code="unknown_topology",
+                    field="execution_override.topology",
+                ) from exc
             topology: Optional[str] = topo_inst.name
             topology_spec: Optional[str] = topo_inst.provenance().spec_id
             optimizer_type = ov_opt_type or OptimizerType.AUTORESEARCH

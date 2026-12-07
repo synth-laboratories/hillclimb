@@ -33,6 +33,7 @@ from ..tui_problems import (
 from .research import trial_preview
 from .candidates import best_public_candidate, public_candidates
 from .presentation_model import resolve_visual_profile
+from .research import trial_preview
 from .run_header import (
     effective_limits,
     extract_pause_reason,
@@ -327,8 +328,9 @@ def render_run_preview(
             target.extend(Text(chunk, style=style) for chunk in chunks)
 
         rows = [heading]
+        blocker_style = "red" if summary.state is RunLifecycleState.FAILED else "yellow"
         if blocker_line and summary.state.is_terminal:
-            _append_wrapped(rows, blocker_line, style="red")
+            _append_wrapped(rows, blocker_line, style=blocker_style)
         if status_note:
             _append_wrapped(rows, status_note, style="yellow")
         for field in fields:
@@ -345,7 +347,6 @@ def render_run_preview(
                 rows.append(Text("  ") + details)
             else:
                 _append_wrapped(rows, phase, style="dim")
-        blocker_style = "red" if summary.state is RunLifecycleState.FAILED else "yellow"
         if blocker_line and not summary.state.is_terminal:
             _append_wrapped(rows, blocker_line, style=blocker_style)
         if custody_text:

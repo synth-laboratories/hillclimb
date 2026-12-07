@@ -31,6 +31,9 @@ from ..tui_theme import (
     format_header_styled,
     format_tab_bar_styled,
 )
+from .app_fleet import build_fleet_footer, register_stream_panel_keys, side_content
+from ..tui_sources import MultiSourceFleetManager
+from ..tui_synth_v1 import SynthV1FleetDirectory
 from .app_context import TuiSessionContext
 from .app_hooks import activate_selected_run
 from .app_keybindings import register_core_keybindings, register_pi_keybindings
@@ -110,13 +113,21 @@ def init_base_widgets(ctx: TuiSessionContext) -> tuple[Any, Any]:
                 ctx.app.invalidate()
 
     ctx.log = TranscriptViewport(
-        ctx.transcript,
+        ctx.visible_transcript(),
         lexer=PiConversationLexer() if ctx.pi_autoresearch else None,
         scrollbar=not ctx.pi_autoresearch,
         on_scroll=lambda: ctx.app.invalidate() if ctx.app is not None else None,
         on_mouse_up=_on_transcript_mouse_up,
     )
     return register_core_keybindings(ctx)
+
+
+def _local_optimizer_configured(fleet_dir: Any) -> bool:
+    if isinstance(fleet_dir, SynthV1FleetDirectory):
+        return fleet_dir._local is not None
+    return isinstance(fleet_dir, MultiSourceFleetManager) and any(
+        profile.kind.value == "local" and profile.endpoint for profile in fleet_dir.profiles()
+    )
 
 
 def build_root_layout(
@@ -138,6 +149,8 @@ def build_root_layout(
             ctx.controller.observation,
             cloud_url=active_url,
             cloud_backend_name=ctx.active_cloud_backend_name,
+            fleet=ctx.controller.fleet,
+            local_optimizer_configured=_local_optimizer_configured(ctx.fleet_dir),
         )
 
     heading = Window(
@@ -235,8 +248,10 @@ def _build_pi_layout(
     )
     ctx.pi_ledger_pane = pi_ledger_pane
 
+    pi_side_control = FormattedTextControl(lambda: side_content(ctx), focusable=True)
+    register_stream_panel_keys(ctx, pi_side_control)
     pi_side_pane = ScrollablePaneWindow(
-        content=FormattedTextControl(lambda: ctx.side_ansi, focusable=True),
+        content=pi_side_control,
         right_margins=[ScrollbarMargin(display_arrows=True)],
         wrap_lines=False,
         content_key=lambda: (
@@ -551,6 +566,7 @@ def _build_pi_layout(
                 HSplit([pi_side_pane], height=Dimension(min=3, weight=1)),
                 pi_boxes_stack,
                 pi_side_bottom,
+                build_fleet_footer(ctx),
             ]
         ),
         padding_top=1,

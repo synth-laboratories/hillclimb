@@ -544,8 +544,12 @@ def _evaluate_watcher(
                 tested = [t for t in trials.values() if t.get("experiment_id") == key]
                 if tested and not any(t.get("finding_ids") for t in tested):
                     return _fire(
-                        tpl, f"Experiment {key} closed with no finding", cursor,
-                        sev="warning", phase=BoxPhase.COMPLETED, experiment_id=key,
+                        tpl,
+                        f"Experiment {key} closed with no finding",
+                        cursor,
+                        sev="warning",
+                        phase=BoxPhase.COMPLETED,
+                        experiment_id=key,
                         trial_ids=[trial["id"] for trial in tested],
                     )
         return False, {}, cursor, "info", BoxPhase.ARMED
@@ -557,8 +561,12 @@ def _evaluate_watcher(
         point = milestones.get(objective_id) if isinstance(milestones, Mapping) else None
         if isinstance(point, Mapping) and point.get("authority") == "evaluator":
             return _fire(
-                tpl, f"Research objective {objective_id} reached its target", cursor,
-                phase=BoxPhase.COMPLETED, objective_id=objective_id, evidence=dict(point),
+                tpl,
+                f"Research objective {objective_id} reached its target",
+                cursor,
+                phase=BoxPhase.COMPLETED,
+                objective_id=objective_id,
+                evidence=dict(point),
             )
         return False, {}, cursor, "info", BoxPhase.ARMED
 
@@ -599,26 +607,45 @@ def step_temper_box(
     box: TemperBoxState, obs: Any, *, now_epoch_s: float
 ) -> tuple[TemperBoxState, tuple[BoxIntent, ...], BoxReceipt | None]:
     """Pure deterministic transition step for one Temper Box over a `RunObservation`."""
-    from .temper_boxes import _TEMPLATES, BoxPhase, BoxReceipt, _require_finite_number
+    from .temper_boxes import (
+        _TEMPLATES,
+        FLEET_ROWS_TEMPLATE,
+        BoxPhase,
+        BoxReceipt,
+        RenderPanelIntent,
+        _require_finite_number,
+    )
 
     now = _require_finite_number(now_epoch_s, "now_epoch_s")
+    # Fleet templates receive the TUI's fleet rows rather than any single run observation.
+    if box.template == FLEET_ROWS_TEMPLATE:
+        return box, (), None
     if box.phase is BoxPhase.PAUSED or box.phase.is_terminal:
         return box, (), None
     if box.max_fires is not None and box.fire_count >= box.max_fires:
         return replace(box, phase=BoxPhase.EXHAUSTED), (), None
 
-    nobs = _normalize_obs(obs, now_epoch_s=now)
+    panel = _TEMPLATES[box.template].category == "panel"
+    unavailable = panel and obs is None
+    nobs = _normalize_obs(
+        {"run_id": box.run_id or "", "state": "unavailable"} if unavailable else obs,
+        now_epoch_s=now,
+    )
+    # Stop ordinary watchers when the watched run stops. Completion-style watchers are
+    # exempt: their job is to fire and self-complete on the same signal.
     watched_run_id = box.run_id or nobs.run_id
     if (
-        watched_run_id
+        not panel
+        and watched_run_id
         and nobs.run_id == watched_run_id
         and nobs.is_stopped
         and box.template not in {"completion_wake", "research_milestone", "experiment_review_due"}
     ):
         return replace(box, phase=BoxPhase.PAUSED), (), None
     before_phase, working_box = box.phase, box
+    render_only = panel and (nobs.is_stopped or unavailable)
     if box.phase is BoxPhase.COOLDOWN:
-        if box.last_fired_at is not None and now < box.last_fired_at + float(box.cooldown_seconds):
+        if not render_only and box.last_fired_at is not None and now < box.last_fired_at + float(box.cooldown_seconds):
             if box.template == "stall_watchdog":
                 if nobs.is_paused or nobs.is_blocked:
                     cleared = _clear_stall_cursor(dict(box.state_cursor))
@@ -635,8 +662,23 @@ def step_temper_box(
         working_box = replace(box, phase=BoxPhase.ARMED)
 
     target_run_id = working_box.run_id or (nobs.run_id or None)
-    if _TEMPLATES[working_box.template].category == "panel":
+    if panel:
         output = _evaluate_panel(working_box, nobs)
+        final = nobs.is_terminal and not nobs.pending_closure
+        if unavailable:
+            output_status, line = "unavailable", "Observation unavailable"
+        elif nobs.is_stopped and not final:
+            reasons = ", ".join(nobs.pending_closure) or "execution unconfirmed"
+            output_status, line = "provisional", f"{nobs.state}: provisional ({reasons})"
+        elif final:
+            output_status, line = "final", f"{nobs.state}: final"
+        elif nobs.is_paused:
+            output_status, line = "paused", "Paused"
+        else:
+            output_status, line = "", ""
+        if output_status:
+            output["observation_status"] = output_status
+            output["lines"] = [line, *output["lines"]]
         changed = working_box.last_output != output
         next_fire_count = working_box.fire_count + (1 if changed else 0)
         intents = _build_intents(
@@ -647,20 +689,22 @@ def step_temper_box(
             severity="info",
             next_fire_count=max(1, next_fire_count),
         )
+        if render_only:
+            intents = tuple(intent for intent in intents if isinstance(intent, RenderPanelIntent))
         if not changed:
             return working_box, intents, None
-        after_phase = (
-            BoxPhase.EXHAUSTED
-            if (working_box.max_fires is not None and next_fire_count >= working_box.max_fires)
-            else (
-                BoxPhase.COOLDOWN
-                if (
-                    working_box.cooldown_seconds > 0
-                    and ("wake_agent" in working_box.actions or "notify_user" in working_box.actions)
-                )
-                else BoxPhase.ARMED
-            )
-        )
+        if final:
+            after_phase = BoxPhase.COMPLETED
+        elif working_box.max_fires is not None and next_fire_count >= working_box.max_fires:
+            after_phase = BoxPhase.EXHAUSTED
+        elif (
+            not render_only
+            and working_box.cooldown_seconds > 0
+            and ("wake_agent" in working_box.actions or "notify_user" in working_box.actions)
+        ):
+            after_phase = BoxPhase.COOLDOWN
+        else:
+            after_phase = BoxPhase.ARMED
         next_cursor = dict(working_box.state_cursor)
     else:
         fired, output, next_cursor, severity, complete_phase = _evaluate_watcher(

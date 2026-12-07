@@ -111,6 +111,7 @@ class _ChatSessionProtocol(Protocol):
         on_tool_call: Optional[Callable[[str, dict[str, Any], bool, str], None]],
         *,
         on_status: Optional[Callable[[str, dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> str: ...
     def _rollback_pending_history(
         self,
@@ -578,7 +579,8 @@ def run_chat_turn(
                     fn = call.get("function") if isinstance(call.get("function"), Mapping) else {}
                     tool_name = str(fn.get("name") or "")
                     result_json = session._execute_tool(
-                        tool_name, fn.get("arguments"), on_tool_call, on_status=on_status
+                        tool_name, fn.get("arguments"), on_tool_call, on_status=on_status,
+                        cancel_event=cancel_event,
                     )
                     session._history.append(
                         {

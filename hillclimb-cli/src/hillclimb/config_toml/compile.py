@@ -566,6 +566,7 @@ def compile_plan_to_daemon_campaign(
     proposer_url: Optional[str] = None,
     proposer_provider: Optional[str] = None,
     proposer_api_key_env: Optional[str] = None,
+    daemon: Optional[str] = None,
 ) -> dict[str, object]:
     """Compile a Stage A ``ResolvedRunPlan`` directly into a Rust daemon ``CampaignConfig``."""
     from ..request.pillars import ExecutionMode, TargetKind
@@ -574,6 +575,17 @@ def compile_plan_to_daemon_campaign(
 
     if not isinstance(plan, ResolvedRunPlan):
         raise TypeError(f"Expected ResolvedRunPlan, got {type(plan).__name__}")
+    from .native_craftax import CRAFTAX_SUITE, compile_native_craftax
+
+    if plan.target is not None and plan.target.suite == CRAFTAX_SUITE:
+        from ..launcher import default_daemon
+
+        if any(value is not None for value in (
+            seed_prompts, train_tasks, val_tasks, final_test_tasks, tasks,
+            target_metadata_sha256, proposer_url, proposer_provider, proposer_api_key_env,
+        )):
+            raise OptimizerConfigError("Native Craftax inputs must come from the approved request")
+        return compile_native_craftax(plan, run_id, daemon if daemon is not None else default_daemon())
     if plan.engine_family not in {"specialty", "autoresearch"}:
         raise OptimizerConfigError(
             f"ResolvedRunPlan engine_family={plan.engine_family!r} is unsupported for daemon CampaignConfig"

@@ -1140,9 +1140,13 @@ class MultiSourceFleetManager:
         *,
         optimizer_type: Optional[OptimizerType] = None,
         live_only: bool = False,
+        include_history: bool = False,
     ) -> FleetSnapshot:
         """Aggregate runs across all enabled sources with strict per-source outage isolation."""
+        from .tui_synth_v1 import SynthV1FleetDirectory
+
         by_qid: dict[QualifiedRunId, RunSummary] = {}
+        history_truncated = False
         health_entries: list[SourceHealthSnapshot] = []
         now_s = time.time()
 
@@ -1164,11 +1168,14 @@ class MultiSourceFleetManager:
 
             try:
                 provider = self._resolve_provider(profile)
-                snap = provider.list_fleet(
-                    optimizer_type=optimizer_type,
-                    live_only=live_only,
-                )
+                if include_history and isinstance(provider, SynthV1FleetDirectory):
+                    snap = provider.list_fleet(
+                        optimizer_type=optimizer_type, live_only=live_only, include_history=True,
+                    )
+                else:
+                    snap = provider.list_fleet(optimizer_type=optimizer_type, live_only=live_only)
             except Exception as exc:
+                history_truncated |= include_history
                 auth_state = (
                     CloudAuthState.MISSING_KEY
                     if isinstance(exc, HillclimbError) and "Missing credential" in str(exc)
@@ -1188,6 +1195,7 @@ class MultiSourceFleetManager:
                 self._health[profile.name] = health
                 health_entries.append(health)
                 continue
+            history_truncated |= snap.history_truncated
 
             status, auth_state, detail = self._extract_provider_status(profile, snap)
             source_run_count = 0
@@ -1260,6 +1268,7 @@ class MultiSourceFleetManager:
             cloud_auth_env=cloud_auth_env,
             cloud_detail=cloud_detail,
             source_health=tuple(health_entries),
+            history_truncated=history_truncated,
         )
 
     def open_source(self, summary: RunSummary) -> RunSource:

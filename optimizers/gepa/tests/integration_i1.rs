@@ -49,7 +49,7 @@ fn first_role_turn(controller: &mut GepaController) -> Result<RoleTurnSpec, Stri
     Err("no proposer turn".into())
 }
 
-fn legacy_keys() -> Vec<&'static str> {
+fn compact_adaptive_keys() -> Vec<&'static str> {
     let mut keys = vec![
         "reflector",
         "generation",
@@ -62,6 +62,10 @@ fn legacy_keys() -> Vec<&'static str> {
         "proposer_guidance",
         "output_contract",
         "task",
+        "selected_levers",
+        "component_selector",
+        "merge_ancestor",
+        "stagnation_escape",
         // Non-strict inputs always carry `role_config` (bounded retries, typed failures).
         "role_config",
     ];
@@ -113,8 +117,12 @@ fn legacy_reflector_without_roles_keeps_role_input_shape() -> Result<(), String>
             json!({"reflector": reflector, "reflection_evidence": "compact"}),
         ))?;
         let spec = first_role_turn(&mut controller)?;
-        assert_eq!(keys(&spec.input), legacy_keys());
+        assert_eq!(keys(&spec.input), compact_adaptive_keys());
         assert_eq!(spec.input["reflector"], json!(reflector));
+        assert_eq!(spec.input["component_selector"], "round_robin");
+        assert_eq!(spec.input["selected_levers"], json!(["stage2_system"]));
+        assert_eq!(spec.input["merge_ancestor"], Value::Null);
+        assert_eq!(spec.input["stagnation_escape"], Value::Null);
     }
     // Default options serialize without the new fields, so stored option blobs are unchanged.
     let encoded = serde_json::to_value(GepaOptions::default()).map_err(|e| e.to_string())?;
@@ -173,10 +181,10 @@ fn workspace_summary_flag_injects_training_only_summary() -> Result<(), String> 
         assert!(!summary.contains(leaked), "summary leaks {leaked}");
         assert!(!rendered.contains(leaked), "proposer input leaks {leaked}");
     }
-    // Off (with legacy compact evidence): the input keeps the legacy shape.
+    // Disabling the workspace leaves only the adaptive compact fields.
     let mut off = GepaController::new(config(json!({"reflection_evidence": "compact"})))?;
     let spec = first_role_turn(&mut off)?;
-    assert_eq!(keys(&spec.input), legacy_keys());
+    assert_eq!(keys(&spec.input), compact_adaptive_keys());
     // The non-strict default (`auto`) only adds the full-evidence marker.
     let mut default = GepaController::new(config(Value::Null))?;
     let spec = first_role_turn(&mut default)?;

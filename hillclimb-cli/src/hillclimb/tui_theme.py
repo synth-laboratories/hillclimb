@@ -276,11 +276,25 @@ def format_header_styled(
     *,
     cloud_url: Optional[str] = None,
     cloud_backend_name: Optional[str] = None,
+    fleet: Optional[FleetSnapshot] = None,
+    local_optimizer_configured: bool = False,
 ) -> StyleAndTextTuples:
     """Build color-coded top header bar for prompt_toolkit."""
     from .tui.run_header import format_run_spend, observation_status_note
 
     cloud_tokens = _cloud_provider_header_tokens(cloud_url, cloud_backend_name)
+    if fleet is not None:
+        local_label = fleet.local_status.value if local_optimizer_configured else "unconfigured"
+        local_class = _conn_class(fleet.local_status) if local_optimizer_configured else "class:conn-off"
+        cloud_label = fleet.cloud_status.value if cloud_url else "unconfigured"
+        if cloud_url and fleet.cloud_auth in {CloudAuthState.INVALID_KEY, CloudAuthState.MISSING_KEY}:
+            cloud_label += f" ({fleet.cloud_auth.value.replace('_', ' ')})"
+        cloud_tokens = [
+            ("class:dim", "  ·  local optimizer: "),
+            (local_class, local_label),
+            *(cloud_tokens or [("class:dim", "  ·  cloud: ")]),
+            (_conn_class(fleet.cloud_status), cloud_label),
+        ]
     if obs is None:
         return [("class:algo", " hillclimb "), ("class:dim", "  no active run"), *cloud_tokens]
     summary = obs.summary

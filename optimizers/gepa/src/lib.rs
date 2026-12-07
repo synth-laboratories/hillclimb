@@ -901,10 +901,11 @@ mod legacy_search_stop_tests {
     use super::SearchStop;
 
     #[test]
-    fn reads_round_limit_and_writes_the_current_name() {
-        let stop: SearchStop = serde_json::from_str(r#""round_limit""#).unwrap();
+    fn reads_round_limit_and_writes_the_current_name() -> serde_json::Result<()> {
+        let stop: SearchStop = serde_json::from_str(r#""round_limit""#)?;
         assert!(matches!(stop, SearchStop::StepLimit));
-        assert_eq!(serde_json::to_string(&stop).unwrap(), r#""step_limit""#);
+        assert_eq!(serde_json::to_string(&stop)?, r#""step_limit""#);
         assert!(serde_json::from_str::<SearchStop>(r#""unknown_limit""#).is_err());
+        Ok(())
     }
 }

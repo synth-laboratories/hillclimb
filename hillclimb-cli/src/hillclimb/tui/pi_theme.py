@@ -163,6 +163,7 @@ _FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _TOOL_NAME_RE = re.compile(r"[\w.-]+(?=\()")
 _TOOL_ARGUMENT_RE = re.compile(r"""(?P<value>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|\b\w+(?==)""")
 _TOOL_STATUS_RE = re.compile(r"(?<=\)) (?=[✓✗ℹ](?: |$))| (?=✓$)")
+_CODEX_TOOL_RE = re.compile(r"(Ran|Called|Edited) (.*) ([✓✗](?: .*)?)")
 
 
 def _lex_inline(text: str, base_style: str = "") -> list[tuple[str, str]]:
@@ -196,6 +197,14 @@ def _lex_inline(text: str, base_style: str = "") -> list[tuple[str, str]]:
 
 def _lex_tool(text: str) -> list[tuple[str, str]]:
     out = [("class:tool-bullet", "  ● ")]
+    if action := _CODEX_TOOL_RE.fullmatch(text):
+        verb, label, status = action.groups()
+        return [
+            *out,
+            ("class:tool-name", f"{verb} "),
+            ("class:tool-value", label),
+            ("class:tool-ok" if status == "✓" else "class:tool-err", f" {status}"),
+        ]
     status = _TOOL_STATUS_RE.search(text)
     body = text[:status.start()] if status else text
     name = _TOOL_NAME_RE.match(body)
@@ -256,6 +265,8 @@ class PiConversationLexer(Lexer):
                 return [("class:role", "› "), ("class:user-text", text[2:])]
             if text.startswith("  ● "):
                 return _lex_tool(text[4:])
+            if text.startswith(("    ↳ ", "    │ ")):
+                return [("class:muted", text)]
 
             prefix = []
             if text.startswith("✦ "):

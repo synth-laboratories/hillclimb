@@ -262,6 +262,7 @@ def _stage_cloud_bundle_obj(bridge: Any, args: Mapping[str, Any]) -> Any:
         files=files_arg,
         exclude=excludes,
         require_dockerfile=require_dockerfile,
+        base_image_layout=args.get("base_image_layout"),
     )
 
 
@@ -313,7 +314,10 @@ def list_cloud_launch_choices_tool(bridge: Any, args: Mapping[str, Any]) -> dict
         raise ValueError("list_cloud_launch_choices requires a synth-v1 fleet directory")
     cap_usd = float(args["cap_usd"]) if args.get("cap_usd") is not None else 5.0
     workers = int(args["workers"]) if args.get("workers") is not None else None
-    return fleet_dir.get_cloud_launch_choices(cap_usd=cap_usd, workers=workers)
+    return fleet_dir.get_cloud_launch_choices(
+        cap_usd=cap_usd, workers=workers, profile=args.get("profile"),
+        wall_time_seconds=args.get("wall_time_seconds"), include_wallet=True,
+    )
 
 
 def resolve_cloud_bundle_input_files(

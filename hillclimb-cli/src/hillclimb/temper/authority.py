@@ -571,7 +571,8 @@ class TemperBoxAuthority:
         self.db_path = Path(db_path) if db_path is not None else resolve_temper_boxes_db_path()
 
     def _http_repo(self, target: TemperBoxTarget) -> Optional[HttpTemperBoxRepository]:
-        if target.storage is TemperBoxStorage.LOCAL_TUI or not target.gateway_url:
+        # Cloud runs still try the Cloud gateway first; an explicit 404/501 falls back to local SQLite.
+        if not target.gateway_url:
             return None
         return HttpTemperBoxRepository(
             target.gateway_url,

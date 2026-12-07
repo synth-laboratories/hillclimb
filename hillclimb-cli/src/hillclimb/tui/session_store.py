@@ -186,6 +186,8 @@ class SavedTuiSession:
     context_summary: str | None = None
     rex_panes: tuple[SavedRexPane, ...] = ()
     temper_delivery_receipts: tuple[str, ...] = ()
+    codex_thread_id: str | None = None
+    agent_handoff: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         _validate_session_id(self.session_id)
@@ -195,10 +197,12 @@ class SavedTuiSession:
             raise ValueError("SavedTuiSession.updated_at must be a non-empty string")
         if not isinstance(self.title, str):
             raise TypeError("SavedTuiSession.title must be a string")
-        for opt_field in ("model", "effort", "active_run_id", "last_response_id", "approval_workspace", "context_summary"):
+        for opt_field in ("model", "effort", "active_run_id", "last_response_id", "approval_workspace", "context_summary", "codex_thread_id"):
             val = getattr(self, opt_field)
             if val is not None and not isinstance(val, str):
                 raise TypeError(f"SavedTuiSession.{opt_field} must be a string or None")
+        if self.agent_handoff is not None and not isinstance(self.agent_handoff, dict):
+            raise TypeError("SavedTuiSession.agent_handoff must be a dictionary or None")
         if self.approval_mode not in (None, "manual", "strict", "yolo"):
             raise ValueError("SavedTuiSession.approval_mode must be manual, strict, or yolo")
         if not isinstance(self.history, tuple) or any(
@@ -237,6 +241,8 @@ class SavedTuiSession:
             "effort": self.effort,
             "active_run_id": self.active_run_id,
             "last_response_id": self.last_response_id,
+            **({"codex_thread_id": self.codex_thread_id} if self.codex_thread_id else {}),
+            **({"agent_handoff": _sanitize_json_value(self.agent_handoff)} if self.agent_handoff else {}),
             "history": [_sanitize_json_value(item) for item in self.history],
             "transcript": [_redact_secrets_in_text(line) for line in self.transcript],
             "usage": _sanitize_json_value(self.usage),
@@ -304,6 +310,8 @@ class SavedTuiSession:
             effort=payload.get("effort"),
             active_run_id=payload.get("active_run_id"),
             last_response_id=payload.get("last_response_id"),
+            codex_thread_id=payload.get("codex_thread_id"),
+            agent_handoff=_sanitize_json_value(payload.get("agent_handoff")),
             history=tuple(_sanitize_json_value(dict(item)) for item in raw_history),
             transcript=tuple(raw_transcript),
             usage=_sanitize_json_value(dict(raw_usage)),

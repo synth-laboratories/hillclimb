@@ -222,6 +222,10 @@ def build_gateway_observation(
         "event_seq": int(snapshot.get("snapshot_seq") or 0),
         "epoch": int(record.get("limits_revision") or 0),
         "failure_code": record.get("failure_code"),
+        "raw_status": {
+            name: record.get(name)
+            for name in ("execution_closed", "accounting_final", "cleanup_complete")
+        },
     }
     return obs, latest_event_id
 

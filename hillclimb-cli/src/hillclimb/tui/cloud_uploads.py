@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import os
 import re
 import stat
@@ -80,9 +79,8 @@ _ALLOWED_SIGNED_PUT_HEADERS = frozenset(
 )
 _RECEIPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _UPLOAD_CHUNK_BYTES = 64 * 1024
-_UPLOAD_RATE_LIMIT_RETRIES = 2
-_UPLOAD_RATE_LIMIT_MAX_WAIT_SECONDS = 60
-_LOGGER = logging.getLogger(__name__)
+_UPLOAD_RATE_LIMIT_WAIT_SECONDS = 240
+_UPLOAD_RATE_LIMIT_ATTEMPTS = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +185,27 @@ def _format_api_error(resp: httpx.Response, *, context: str) -> str:
     )
 
 
+@dataclass(slots=True)
+class _UploadRateLimit:
+    remaining_wait_seconds: int = _UPLOAD_RATE_LIMIT_WAIT_SECONDS
+
+    def request(self, client: httpx.Client, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        for attempt in range(_UPLOAD_RATE_LIMIT_ATTEMPTS):
+            response = client.request(method, path, **kwargs)
+            if response.status_code != 429 or attempt == _UPLOAD_RATE_LIMIT_ATTEMPTS - 1:
+                return response
+            retry_after = response.headers.get("Retry-After", "")
+            # Core's limiter returns delta seconds and refuses before applying the write.
+            if re.fullmatch(r"[0-9]{1,3}", retry_after) is None:
+                return response
+            delay_seconds = max(1, int(retry_after))
+            if delay_seconds > self.remaining_wait_seconds:
+                return response
+            self.remaining_wait_seconds -= delay_seconds
+            time.sleep(delay_seconds)
+        raise AssertionError("Upload retry loop must return its final response")
+
+
 def _verify_file_record(
     record: Mapping[str, Any],
     *,
@@ -251,30 +270,6 @@ def _raise_upload_timeout_in_doubt(
     ) from exc
 
 
-def _post_upload_request(
-    api_client: httpx.Client,
-    path: str,
-    key: str,
-    body: dict[str, Any] | None = None,
-) -> httpx.Response:
-    headers = {"Idempotency-Key": key}
-    response = api_client.post(path, headers=headers, json=body)
-    for _ in range(_UPLOAD_RATE_LIMIT_RETRIES):
-        if response.status_code != 429:
-            break
-        retry_after = response.headers.get("Retry-After", "").strip()
-        if re.fullmatch(r"[0-9]{1,2}", retry_after) is None:
-            break
-        delay = int(retry_after)
-        if not 1 <= delay <= _UPLOAD_RATE_LIMIT_MAX_WAIT_SECONDS:
-            break
-        _LOGGER.info("cloud_upload_rate_limited path=%s retry_in_seconds=%d", path, delay)
-        response.close()
-        time.sleep(delay)
-        response = api_client.post(path, headers=headers, json=body)
-    return response
-
-
 def _put_grant_expired(put_info: Mapping[str, Any] | None) -> bool:
     if put_info is None or not put_info.get("url"):
         return True
@@ -296,6 +291,7 @@ def _upload_single_staged_file(
     storage_client: httpx.Client,
     staged: StagedFile,
     *,
+    rate_limit: _UploadRateLimit,
     bundle_idempotency_key: str,
     prefer_inline_text: bool = False,
     committed_files: Sequence[UploadedFileRef] = (),
@@ -316,11 +312,11 @@ def _upload_single_staged_file(
         if inline_text is not None:
             inline_key = hashlib.sha256(f"inline:{file_key}".encode("ascii")).hexdigest()
             try:
-                inline_resp = _post_upload_request(
-                    api_client,
+                inline_resp = rate_limit.request(
+                    api_client, "POST",
                     "/v1/files",
-                    inline_key,
-                    {
+                    headers={"Idempotency-Key": inline_key},
+                    json={
                         "name": staged.relative_path,
                         "media_type": staged.media_type,
                         "content": inline_text,
@@ -346,11 +342,11 @@ def _upload_single_staged_file(
             return _verify_file_record(inline_doc, staged=staged, reused=False)
 
     try:
-        create_resp = _post_upload_request(
-            api_client,
+        create_resp = rate_limit.request(
+            api_client, "POST",
             "/v1/uploads",
-            file_key,
-            {
+            headers={"Idempotency-Key": file_key},
+            json={
                 "name": staged.relative_path,
                 "media_type": staged.media_type,
                 "size_bytes": staged.size_bytes,
@@ -386,7 +382,7 @@ def _upload_single_staged_file(
     put_info = upload_doc.get("put") if isinstance(upload_doc.get("put"), Mapping) else None
     if _put_grant_expired(put_info):
         try:
-            refresh_resp = api_client.get(f"/v1/uploads/{upload_id}")
+            refresh_resp = rate_limit.request(api_client, "GET", f"/v1/uploads/{upload_id}")
         except httpx.TimeoutException as exc:
             _raise_upload_timeout_in_doubt(
                 exc,
@@ -446,10 +442,10 @@ def _upload_single_staged_file(
 
     finalize_key = hashlib.sha256(f"finalize:{file_key}".encode("ascii")).hexdigest()
     try:
-        fin_resp = _post_upload_request(
-            api_client,
+        fin_resp = rate_limit.request(
+            api_client, "POST",
             f"/v1/uploads/{upload_id}/finalize",
-            finalize_key,
+            headers={"Idempotency-Key": finalize_key},
         )
     except httpx.TimeoutException as exc:
         _raise_upload_timeout_in_doubt(
@@ -630,6 +626,7 @@ def upload_cloud_bundle(
     )
     prefer_inline = is_loopback_url(base_url)
     uploaded: list[UploadedFileRef] = []
+    rate_limit = _UploadRateLimit()
     try:
         for item in staged.files:
             uploaded.append(
@@ -637,6 +634,7 @@ def upload_cloud_bundle(
                     api_client,
                     storage_client,
                     item,
+                    rate_limit=rate_limit,
                     bundle_idempotency_key=idem_key,
                     prefer_inline_text=prefer_inline,
                     committed_files=tuple(uploaded),

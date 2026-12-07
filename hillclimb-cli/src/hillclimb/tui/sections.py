@@ -26,6 +26,7 @@ from ..domain.run_projection import (
 from ..temper_boxes import (
     BoxPhase,
     DEFAULT_WAKE_MAX_FIRES,
+    FLEET_ROWS_TEMPLATE,
     MIN_WAKE_COOLDOWN_SECONDS,
     TemperBoxState,
     TemperBoxValidationError,
@@ -57,6 +58,7 @@ __all__ = [
     "render_model_economics_rows",
     "render_research_log_tree",
     "render_temper_boxes_panel",
+    "render_temper_panel_header",
     "render_temper_strip",
     "render_worker_swimlanes",
     "snapshot_to_temper_box_state",
@@ -997,13 +999,27 @@ def _extract_last_output_lines(last_output: Optional[str | Mapping[str, object]]
 def temper_box_status_label(snap: TemperBoxSnapshot) -> str:
     phase = snap.phase.strip().lower()
     if phase == "armed":
-        return "Live" if snap.template in _VISUAL_PANEL_TEMPLATES else "Watching"
+        if snap.template in _VISUAL_PANEL_TEMPLATES or snap.template == FLEET_ROWS_TEMPLATE:
+            return "Live"
+        return "Watching"
     return {
         "triggered": "Alerted",
         "cooldown": "Cooldown",
         "cooling": "Cooldown",
+        "disabled": "Paused",
+        "done": "Completed",
         "exhausted": "Limit reached",
-    }.get(phase, phase.capitalize())
+    }.get(phase, phase.capitalize() or "Status unavailable")
+
+
+def render_temper_panel_header(snap: TemperBoxSnapshot, *, width: int) -> Text:
+    """Identify the feeding box and keep its status visible in a narrow panel."""
+    header = Text()
+    header.append(f"[{temper_box_status_label(snap)}]", style=_box_phase_style(snap.phase))
+    header.append(f" {snap.name}", style="bold")
+    header.append(f" · rev {snap.revision}", style="dim")
+    header.truncate(max(1, width), overflow="ellipsis")
+    return header
 
 
 def temper_box_activity(
@@ -1236,13 +1252,7 @@ def render_temper_boxes_panel(
     body_max = max(16, eff_width - 4)
     for snap in panel_boxes:
         card_hdr = Text("  ▸ ", style="bold cyan")
-        card_hdr.append(snap.name, style="bold bright_white")
-        card_hdr.append(f" [{snap.template}]", style="cyan")
-        card_hdr.append(f"  {snap.owner_kind}:{snap.owner_id}", style=_box_owner_style(snap.owner_kind))
-        card_hdr.append(f" rev={snap.revision}", style="dim")
-        card_hdr.append(f" ({_box_phase_label(snap.phase)})", style=_box_phase_style(snap.phase))
-        if len(card_hdr.plain) > eff_width:
-            card_hdr.truncate(eff_width)
+        card_hdr.append_text(render_temper_panel_header(snap, width=eff_width - 4))
         lines.append(card_hdr)
 
         low_phase = snap.phase.strip().lower()

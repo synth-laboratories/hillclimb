@@ -16,7 +16,7 @@ from .app_panels import (
     set_layout,
 )
 from .commands import LaunchCmd
-from .providers import get_provider, get_synth_config_path, list_provider_statuses
+from .providers import get_synth_config_path, list_provider_statuses
 
 __all__ = [
     "handle_boxes_slash",
@@ -86,38 +86,26 @@ def handle_layout_slash(ctx: TuiSessionContext, sub_tokens: list[str]) -> None:
 
 
 async def handle_providers_slash(ctx: TuiSessionContext, line: str) -> None:
-    """Handle `/providers ...` inspection, switching, and API-key credential storage."""
+    """Handle `/providers ...` inspection and switching (Codex App Server only)."""
     _, _, arg = line.strip().partition(" ")
     parts = arg.strip().split(None, 2)
     active_p = ctx.pi_agent.route.provider if ctx.pi_agent.route is not None else None
+    if parts and parts[0].lower() != "codex":
+        ctx.append("Operator", "The Hillclimb operator uses Codex App Server. Use codex login for authentication.")
+        return
     statuses = await asyncio.to_thread(
         list_provider_statuses,
         active_provider=active_p,
         include_limits=not bool(parts),
     )
-    if parts and parts[0].lower() == "auth":
-        if len(parts) < 3:
-            ctx.append(
-                "Operator",
-                "usage: /providers auth <synth|morph|reflection|codex> <api_key>  (or /login for Synth OAuth)",
-            )
-            return
-        prov_name, raw_key = parts[1].strip().lower(), parts[2].strip()
-        try:
-            adapter = get_provider(prov_name)
-            auth_st = adapter.save_credential(raw_key)
-            ctx.append("Providers", f"● {auth_st.provider} {auth_st.status} ({auth_st.auth_method})")
-            ctx.request_repaint()
-        except (ValueError, HillclimbError, OSError) as error:
-            ctx.append("Providers", str(error))
-        return
+    statuses = [status for status in statuses if status["provider"] == "codex"]
     target_prov = parts[0].lower() if parts else ""
     if target_prov:
         match = next((s for s in statuses if s["provider"] == target_prov), None)
         if match is None:
             ctx.append(
                 "Operator",
-                f"unknown provider {target_prov!r} (synth | morph | reflection | codex)",
+                f"unknown provider {target_prov!r} (codex)",
             )
             return
         try:
@@ -270,15 +258,17 @@ async def handle_launch_cmd(ctx: TuiSessionContext, parsed_cmd: LaunchCmd) -> No
     try:
         spec = parse_launch_command(parsed_cmd.raw_line)
         if spec.pop("preflight", False):
-            spec.pop("target")
-            report = await asyncio.to_thread(ctx.fleet_dir.preflight_cloud_run, **spec)
-            admissible = report["admissible"]
-            ctx.append(
-                "Server",
-                "Cloud preflight passed. Admission checks only."
-                if admissible
-                else "Cloud preflight refused.",
+            target = spec.pop("target")
+            check = (
+                ctx.fleet_dir.preflight_cloud_run if target == "cloud" else ctx.fleet_dir.preflight_local_run
             )
+            report = await asyncio.to_thread(check, **spec)
+            admissible = report["admissible"]
+            outcome = "passed (admission checks only)" if admissible else "refused"
+            ctx.append("Server", f"{target.capitalize()} preflight {outcome}.")
+            if target == "local" and admissible:
+                plan = report["resolved_plan"]
+                ctx.append("Server", f"{plan['algorithm']} · {plan['plan_digest_sha256']}")
             for refusal in report.get("refusals", []):
                 if isinstance(refusal, Mapping):
                     detail = refusal.get("detail") or ""
@@ -317,7 +307,7 @@ async def handle_launch_cmd(ctx: TuiSessionContext, parsed_cmd: LaunchCmd) -> No
             ctx.board_ref = prev_board_ref
             ctx.transcript.clear()
             ctx.transcript.extend(prev_transcript)
-            ctx.log.set_entries(ctx.transcript)
+            ctx.log.set_entries(ctx.visible_transcript())
             raise
         if prev_source is not None:
             ctx.stream_supervisor.retire_source(prev_source)

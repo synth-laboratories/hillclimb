@@ -87,6 +87,7 @@ class _NormalizedObs:
     ] = ()
     sandboxes_sig: tuple[tuple[str, str, str], ...] = ()
     objective_metric_states_sig: tuple[tuple[str, int | None, float | None, float | None], ...] = ()
+    pending_closure: tuple[str, ...] = ()
 
     @property
     def is_stopped(self) -> bool:
@@ -334,6 +335,18 @@ def _normalize_metric_states_sig(
     return tuple(sorted(rows))
 
 
+def _pending_panel_closure(status: Mapping[str, Any]) -> tuple[str, ...]:
+    """Require positive accounting and cleanup receipts to freeze a terminal panel."""
+    pending = []
+    if status.get("execution_closed") is False:
+        pending.append("execution unconfirmed")
+    if status.get("accounting_final") is not True:
+        pending.append("accounting unconfirmed")
+    if status.get("cleanup_complete") is not True:
+        pending.append("cleanup unconfirmed")
+    return tuple(pending)
+
+
 def _normalize_obs(obs: Any, *, now_epoch_s: float | None = None) -> _NormalizedObs:
     if isinstance(obs, RunObservation):
         proj = project_run(obs, now_epoch_s=now_epoch_s)
@@ -352,6 +365,7 @@ def _normalize_obs(obs: Any, *, now_epoch_s: float | None = None) -> _Normalized
             "research": obs.research,
             "state": raw_state,
             "run_id": proj.run_id,
+            "research": obs.research,
             "workers_active": proj.workers.lanes_active,
             "workers_done": proj.workers.lanes_done,
             "workers_total": proj.workers.lanes_configured,
@@ -405,6 +419,7 @@ def _normalize_obs(obs: Any, *, now_epoch_s: float | None = None) -> _Normalized
             _normalize_scorer_sig(obs.scorer_readiness),
             _normalize_sandboxes_sig(obs.sandboxes, obs.direct_sandboxes),
             _normalize_metric_states_sig(obs.objective_metric_states),
+            _pending_panel_closure(obs.raw_status),
         )
 
     if not isinstance(obs, Mapping) and not (hasattr(obs, "summary") and hasattr(obs, "budget")):
@@ -475,6 +490,7 @@ def _normalize_obs(obs: Any, *, now_epoch_s: float | None = None) -> _Normalized
         "research": _field(obs, "research", {}),
         "state": raw_state,
         "run_id": run_id,
+        "research": _field(obs, "research", {}),
         "workers_active": w_active,
         "workers_done": w_done,
         "workers_total": w_total,
@@ -523,6 +539,9 @@ def _normalize_obs(obs: Any, *, now_epoch_s: float | None = None) -> _Normalized
     )
     for alias, target in _FIELD_ALIASES.items():
         fields[alias] = fields[target]
+    raw_status = _field(obs, "raw_status")
+    if not isinstance(raw_status, Mapping):
+        raw_status = obs if isinstance(obs, Mapping) else {}
     return _NormalizedObs(
         run_id,
         raw_state,
@@ -547,6 +566,7 @@ def _normalize_obs(obs: Any, *, now_epoch_s: float | None = None) -> _Normalized
         _normalize_scorer_sig(_field(obs, "scorer_readiness")),
         _normalize_sandboxes_sig(_field(obs, "sandboxes"), _field(obs, "direct_sandboxes")),
         _normalize_metric_states_sig(_field(obs, "objective_metric_states")),
+        _pending_panel_closure(raw_status),
     )
 
 

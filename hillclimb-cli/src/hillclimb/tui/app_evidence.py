@@ -20,6 +20,7 @@ from ..tui_sources import (
     observe_run_source,
     source_run_reference,
 )
+from .app_operator_streams import open_rex_stream_panel
 from .app_context import TuiSessionContext
 from .evidence import EvidenceTarget, format_evidence_citation, infer_evidence_summary
 from .panels import run_panel_command
@@ -288,6 +289,9 @@ async def restore_rex_workspace(ctx: TuiSessionContext) -> None:
         try:
 
             def reopen() -> None:
+                if pane.view == "stream":
+                    open_rex_stream_panel(ctx, pane.run_id, expected_source=pane.source_digest)
+                    return
                 current = ctx.active_source
                 if current is not None and source_run_reference(current) == pane.run_id:
                     open_rex_panel(ctx, pane.view, current, expected_source=pane.source_digest)

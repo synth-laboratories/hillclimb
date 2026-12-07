@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..temper_boxes import (
+    FLEET_ROWS_TEMPLATE,
     MAX_TEMPER_BOXES,
     BoxPhase,
     BoxReceipt,
@@ -578,9 +579,12 @@ class TemperBoxStore:
                     )
 
                 try:
+                    next_params = existing.params if params is None else params
+                    if existing.template == FLEET_ROWS_TEMPLATE and isinstance(params, Mapping):
+                        next_params = {**existing.params, **params}
                     spec_kwargs: dict[str, Any] = {
                         "title": title if title is not None else existing.title,
-                        "params": params if params is not None else existing.params,
+                        "params": next_params,
                         "actions": actions if actions is not None else existing.actions,
                         "cooldown_seconds": (
                             cooldown_seconds

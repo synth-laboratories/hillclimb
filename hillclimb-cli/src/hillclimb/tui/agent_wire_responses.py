@@ -106,6 +106,7 @@ class _ResponsesSessionProtocol(Protocol):
         on_tool_call: Optional[Callable[[str, dict[str, Any], bool, str], None]],
         *,
         on_status: Optional[Callable[[str, dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> str: ...
     def _remember_response_tool(self, name: str, arguments: Any, output: str) -> str: ...
     def _rollback_pending_history(
@@ -619,7 +620,8 @@ def run_responses_turn(
                     tool_names[call_id] = tool_name
                     arguments = call.get("arguments")
                     result_json = session._execute_tool(
-                        tool_name, arguments, on_tool_call, on_status=on_status
+                        tool_name, arguments, on_tool_call, on_status=on_status,
+                        cancel_event=cancel_event,
                     )
                     tool_receipts.append(session._remember_response_tool(tool_name, arguments, result_json))
                     tool_outputs.append({"type": "function_call_output", "call_id": call_id, "output": result_json})

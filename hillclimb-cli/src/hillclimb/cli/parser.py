@@ -12,6 +12,14 @@ from uuid import UUID
 
 from .. import bench, inference, launcher
 from ..removed_knobs import add_removed_rounds_flags
+from ..run_id_errors import (
+    CLI_EXPECTED_FORM,
+    CLI_NEXT_ACTION,
+    CLI_TYPE_MESSAGE,
+    INVALID_RUN_ID,
+    last_rejected_cli_shape,
+    parse_cli_run_id,
+)
 from ..skill_template import TEMPLATE_NAMES
 
 
@@ -40,12 +48,13 @@ class _ArgumentParser(argparse.ArgumentParser):
         options = argv[:argv.index("--")] if "--" in argv else argv
         if "--json" in options:
             # argparse diagnostics can contain a literal credential supplied by mistake.
-            receipt = {
-                "schema_version": "hillclimb.cli.usage-error.v1",
-                "error": {"code": "invalid_arguments", "command": self.prog,
-                          "next_action": f"Check {self.prog} --help for accepted arguments."},
-                "exit_code": 2,
-            }
+            if CLI_TYPE_MESSAGE in message:
+                error = {"code": INVALID_RUN_ID, "command": self.prog, "expected": CLI_EXPECTED_FORM,
+                         "received_shape": last_rejected_cli_shape(), "next_action": CLI_NEXT_ACTION}
+            else:
+                error = {"code": "invalid_arguments", "command": self.prog,
+                         "next_action": f"Check {self.prog} --help for accepted arguments."}
+            receipt = {"schema_version": "hillclimb.cli.usage-error.v1", "error": error, "exit_code": 2}
             self.exit(2, json.dumps(receipt) + "\n")
         super().error(message)
 
@@ -130,6 +139,9 @@ def _parser() -> argparse.ArgumentParser:
 
     inference.add_arguments(commands.add_parser("inference", help="Local inference providers"))
     bench.add_arguments(commands.add_parser("bench", parents=[output], help="List, run, and inspect benchmark presets"), output)
+    from ..panel_streams.command import add_arguments as add_stream_arguments
+
+    add_stream_arguments(commands.add_parser("stream", help="Publish, observe, and visualize streams"))
 
     update = commands.add_parser("update", parents=[output], help="Refresh the CLI from a local checkout")
     update.add_argument("--source", type=Path)
@@ -216,7 +228,7 @@ def _parser() -> argparse.ArgumentParser:
     logs_parser = commands.add_parser(
         "logs", parents=[output], help="Stream human-readable or NDJSON campaign logs"
     )
-    logs_parser.add_argument("run_id", type=UUID, nargs="?")
+    logs_parser.add_argument("run_id", type=parse_cli_run_id, nargs="?")
     logs_parser.add_argument("-f", "--follow", action="store_true", help="Follow live SSE events until terminal state")
     logs_parser.add_argument("--after-seq", type=int, default=0, help="Replay events strictly after sequence number")
     logs_parser.add_argument("--directory", type=Path)
@@ -226,7 +238,7 @@ def _parser() -> argparse.ArgumentParser:
     mcp_parser = commands.add_parser(
         "mcp", parents=[output], help="Run the dual-profile stdio JSON-RPC 2.0 MCP server (operator or --agent-slot)"
     )
-    mcp_parser.add_argument("--run-id", type=UUID, help="Attach default run UUID")
+    mcp_parser.add_argument("--run-id", type=parse_cli_run_id, help="Attach default run UUID")
     mcp_parser.add_argument("--directory", type=Path, help="Run directory for --run-id")
     mcp_endpoint = mcp_parser.add_mutually_exclusive_group()
     mcp_endpoint.add_argument("--url", type=str, help="Daemon HTTP URL")
@@ -296,7 +308,7 @@ def _parser() -> argparse.ArgumentParser:
         "--agent-model",
         type=str,
         default=None,
-        help="Model for the embedded Pi MCP agent (e.g. synth/inkling-2-mini, morph/morph-dsv41flash, reflection/auto, codex/gpt-5-mini)",
+        help="Model for the native Codex operator (e.g. codex/openai/gpt-6.1-terra)",
     )
     tui_parser.add_argument(
         "--resume",
@@ -376,14 +388,14 @@ def _parser() -> argparse.ArgumentParser:
             run.set_defaults(algorithm=None)
         add_removed_rounds_flags(run, "--iterations", "--trials", "--rounds")
         run.add_argument("--seed", type=int)
-        run.add_argument("--run-id", type=UUID)
+        run.add_argument("--run-id", type=parse_cli_run_id)
         run.add_argument("--directory", type=Path)
         run.add_argument("--detach", action="store_true")
         run.add_argument("--tick-millis", type=int)
 
     # Canonical v2 `fork`, `limits`, `messages`, `reply`, and `operator` commands
     fork_parser = commands.add_parser("fork", parents=[output], help="Fork a checkpoint slice at barrier or --at-seq")
-    fork_parser.add_argument("run_id", type=UUID, nargs="?")
+    fork_parser.add_argument("run_id", type=parse_cli_run_id, nargs="?")
     fork_parser.add_argument("--destination", type=Path, required=True)
     fork_parser.add_argument("--proposal", action="store_true")
     fork_parser.add_argument("--intervention", type=Path)
@@ -393,7 +405,7 @@ def _parser() -> argparse.ArgumentParser:
     fork_parser.add_argument("--auth-token-env", type=str)
 
     limits_parser = commands.add_parser("limits", parents=[output], help="Inspect or update live run limits")
-    limits_parser.add_argument("run_id", type=UUID, nargs="?")
+    limits_parser.add_argument("run_id", type=parse_cli_run_id, nargs="?")
     limits_parser.add_argument("--cost-usd-max", type=str, help="New USD decimal spend cap")
     limits_parser.add_argument("--micros", type=int, help="New cap in USD micros")
     limits_parser.add_argument("--op-id", type=UUID)
@@ -403,7 +415,7 @@ def _parser() -> argparse.ArgumentParser:
     limits_parser.add_argument("--auth-token-env", type=str)
 
     msgs_parser = commands.add_parser("messages", parents=[output], help="List run messages or send guidance")
-    msgs_parser.add_argument("run_id", type=UUID, nargs="?")
+    msgs_parser.add_argument("run_id", type=parse_cli_run_id, nargs="?")
     msgs_parser.add_argument("--text", type=str, help="Guidance message text to send")
     msgs_parser.add_argument("--op-id", type=UUID)
     msgs_parser.add_argument("--expected-epoch", type=int)
@@ -412,7 +424,7 @@ def _parser() -> argparse.ArgumentParser:
     msgs_parser.add_argument("--auth-token-env", type=str)
 
     reply_parser = commands.add_parser("reply", parents=[output], help="Send steering/reply text to an active run")
-    reply_parser.add_argument("run_id", type=UUID, nargs="?")
+    reply_parser.add_argument("run_id", type=parse_cli_run_id, nargs="?")
     reply_parser.add_argument("text", type=str)
     reply_parser.add_argument("--op-id", type=UUID)
     reply_parser.add_argument("--expected-epoch", type=int)
@@ -424,7 +436,7 @@ def _parser() -> argparse.ArgumentParser:
     op_subs = operator_parser.add_subparsers(dest="operator_action", required=True)
     for op_name in ("confirm-price", "reconcile", "edit-runtime", "revert-runtime", "send"):
         sub = op_subs.add_parser(op_name, parents=[output])
-        sub.add_argument("run_id", type=UUID)
+        sub.add_argument("run_id", type=parse_cli_run_id)
         sub.add_argument("--directory", type=Path)
         sub.add_argument("--op-id", type=UUID)
         sub.add_argument("--expected-epoch", type=int)
@@ -450,18 +462,18 @@ def _parser() -> argparse.ArgumentParser:
 
     daemon = commands.add_parser("daemon", parents=[output], help="Manage the local daemon for one run")
     daemon.add_argument("daemon_action", choices=("status", "stop"))
-    daemon.add_argument("run_id", type=UUID)
+    daemon.add_argument("run_id", type=parse_cli_run_id)
     daemon.add_argument("--directory", type=Path)
     daemon.set_defaults(handler=lifecycle)
 
     results = commands.add_parser("results", parents=[output], help="Read committed metrics from a local run ledger")
-    results.add_argument("run_id", type=UUID)
+    results.add_argument("run_id", type=parse_cli_run_id, help="Run UUID printed by `hillclimb run --detach --json`")
     results.add_argument("--directory", type=Path)
     results.add_argument("--immutable-backup", action="store_true", help="Read a frozen SQLite backup with no journal sidecars")
     results.set_defaults(handler=read_results)
 
     wait = commands.add_parser("wait", parents=[output], help="Wait for a terminal run receipt")
-    wait.add_argument("run_id", type=UUID)
+    wait.add_argument("run_id", type=parse_cli_run_id, help="Run UUID printed by `hillclimb run --detach --json`")
     wait.add_argument("--directory", type=Path)
     wait.add_argument("--timeout", type=float, metavar="SECONDS")
     wait.set_defaults(handler=wait_for_run)
@@ -498,7 +510,8 @@ def _parser() -> argparse.ArgumentParser:
     ):
         operation = commands.add_parser(name, parents=[output])
         operation.add_argument(
-            "run_id", type=UUID, nargs="?" if name in url_enabled else None
+            "run_id", type=parse_cli_run_id, nargs="?" if name in url_enabled else None,
+            help="Run UUID printed by `hillclimb run --detach --json`",
         )
         if name == "attach":
             operation.add_argument("--headless", action="store_true")

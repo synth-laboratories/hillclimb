@@ -14,7 +14,8 @@ from ..tui_sources import (
     source_run_reference,
 )
 from ..tui_synth_v1 import SynthV1FleetDirectory, SynthV1RunSource
-from . import agent_session as _agent_session
+from .app_operator_streams import open_stream_panel, reload_temper_panel
+from . import codex_session as _codex_session
 from .app_agent_turn import (
     force_queued_message as _force_queued_message_impl,
     handle_pi_agent_turn,
@@ -146,8 +147,23 @@ async def respond(
         if len(permission_parts) == 1:
             ctx.append(
                 "Operator",
-                "usage: /panel <preview|events|workers|objectives|overview|outputs|log_tree|runs|boxes|cards>",
+                "usage: /panel <preview|events|workers|objectives|overview|outputs|log_tree|runs|fleet|boxes|cards|reload>",
             )
+            return
+        if permission_parts[1].startswith("stream "):
+            panel_id = line.split(maxsplit=2)[2].strip()
+            try:
+                await asyncio.to_thread(open_stream_panel, ctx, panel_id, "embedded", None)
+            except (ValueError, OSError, HillclimbError) as error:
+                ctx.append("Operator", str(error))
+            return
+        if permission_parts[1] == "reload":
+            try:
+                result = reload_temper_panel(ctx)
+            except ValueError as error:
+                ctx.append("Operator", str(error))
+            else:
+                ctx.append("Operator", f"Reloaded Temper Fleet ({len(result['columns'])} columns available).")
             return
         try:
             panel = permission_parts[1]
@@ -278,7 +294,7 @@ async def respond(
                 ):
                     return
             if model is None:
-                available = ", ".join(_agent_session.list_available_agent_models()) or "none"
+                available = ", ".join(_codex_session.codex_operator_models()) or "none"
                 ctx.append(
                     "Operator", f"model: {ctx.pi_agent.model_label}  |  available: {available}"
                 )

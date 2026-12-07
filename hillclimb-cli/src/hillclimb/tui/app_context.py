@@ -28,6 +28,7 @@ from ..rex.protocol import (
     write_osc_sequence,
 )
 from ..rex.settings import RexSettings
+from ..temper_boxes import FLEET_ROWS_TEMPLATE
 from ..terminal_appearance import ThemeMode
 from ..tui_model import (
     MAX_TRANSCRIPT_MESSAGES,
@@ -70,6 +71,8 @@ from .stream_runtime import (
     merge_local_temper_boxes,
     read_local_sqlite_temper_boxes,
 )
+from .codex_tool_transcript import collapse_tool_details
+from .terminal_clipboard import is_model_reply, model_reply_at
 from .viewport import coalesce_bullet_entry
 
 __all__ = ["TuiSessionContext"]
@@ -204,6 +207,27 @@ class TuiSessionContext:
     refresh_permissions_fn: Optional[Callable[[], None]] = None
     choose_agent_model_fn: Optional[Callable[[], Any]] = None
 
+    # Codex transcript tool-detail toggle (Ctrl-T)
+    show_tool_details: bool = False
+
+    # Panel streams (configured from HILLCLIMB_PANEL_STREAM_* in pi mode)
+    stream_connection: Any = None
+    stream_temper_database: Optional[str] = None
+    stream_temper_inbox: Optional[str] = None
+    stream_browsers: Any = None
+    run_stream_watchers: Any = None
+    embedded_stream_panel: Any = None
+    stream_panel_wake: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+    # Temper Fleet panel
+    fleet_panel_ansi: ANSI = dataclasses.field(default_factory=lambda: ANSI(""))
+    fleet_panel_cache: Any = None
+    fleet_renderer: Any = None
+    fleet_panel_definition: Optional[TemperBoxSnapshot] = None
+    fleet_panel_definition_unavailable: bool = False
+    fleet_panel_revision: int = 0
+    previous_preview_visibility: tuple[bool, bool] = (False, False)
+
     def schedule_ui(self, fn: Any) -> None:
         self.ui_mailbox.post_on_ui(fn)
 
@@ -243,18 +267,15 @@ class TuiSessionContext:
 
     @staticmethod
     def is_reply(item: str) -> bool:
-        if item.startswith("Pi  "):
-            return bool(item[4:].strip())
-        return item.startswith("✦ ") and bool(item[2:].strip())
+        return is_model_reply(item)
+
+    def visible_transcript(self) -> tuple[str, ...]:
+        if self.show_tool_details:
+            return tuple(self.transcript)
+        return tuple(map(collapse_tool_details, self.transcript))
 
     def reply_at(self, position: int) -> Optional[str]:
-        start = 0
-        for item in self.transcript:
-            end = start + len(item)
-            if start <= position <= end:
-                return item if self.is_reply(item) else None
-            start = end + 2
-        return None
+        return model_reply_at(self.visible_transcript(), position)
 
     def pi_visible_focus_windows(self, terminal_cols: int) -> list[Any]:
         windows: list[Any] = [self.entry.window]
@@ -317,11 +338,12 @@ class TuiSessionContext:
     def read_local_boxes_for_run(self, run_id: str) -> tuple[TemperBoxSnapshot, ...]:
         if self.mcp_bridge is None:
             return ()
-        return read_local_sqlite_temper_boxes(
+        local_boxes = read_local_sqlite_temper_boxes(
             run_id,
             db_paths=(self.mcp_bridge._box_db_path(),),
             include_global=True,
         )
+        return tuple(box for box in local_boxes if box.template != FLEET_ROWS_TEMPLATE)
 
     def merge_local_boxes(
         self,
@@ -507,9 +529,9 @@ class TuiSessionContext:
             self.transcript.append(f"{who}  {text}")
         if self.log is not None:
             if clear_streaming:
-                self.log.update(entries=self.transcript, streaming_text="")
+                self.log.update(entries=self.visible_transcript(), streaming_text="")
             else:
-                self.log.set_entries(self.transcript)
+                self.log.set_entries(self.visible_transcript())
 
     def render_sidebar_now(self) -> None:
         cols = self.app.output.get_size().columns if self.app is not None else 120
@@ -565,6 +587,7 @@ class TuiSessionContext:
             title = "TUI session"
         raw_usage = state.get("usage")
         usage_dict = dict(raw_usage) if isinstance(raw_usage, Mapping) else {}
+        cloud_ep = self.current_cloud_endpoint()
         return SavedTuiSession(
             session_id=self.session_id,
             created_at=self.session_created_at,
@@ -574,6 +597,10 @@ class TuiSessionContext:
             effort=state.get("effort"),
             active_run_id=active_id,
             last_response_id=state.get("last_response_id"),
+            codex_thread_id=state.get("codex_thread_id"),
+            agent_handoff=self.pi_agent.export_handoff(
+                run_id=active_id, backend_url=cloud_ep.url if cloud_ep else None,
+            ),
             history=tuple(dict(h) for h in state.get("history", ()) if isinstance(h, Mapping)),
             transcript=tuple(self.transcript),
             usage=usage_dict,

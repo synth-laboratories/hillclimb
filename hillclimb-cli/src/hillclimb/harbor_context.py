@@ -13,7 +13,7 @@ __all__ = [
 
 HARBOR_CONTEXT_SCHEMA_VERSION = "synth.harbor-context.v1"
 _REQUIRED_KEYS = frozenset({"schema_version", "context_root", "dockerfile_path"})
-_ALLOWED_KEYS = _REQUIRED_KEYS | frozenset({"required_files", "base_image_ref", "suite_path"})
+_ALLOWED_KEYS = _REQUIRED_KEYS | frozenset({"required_files", "base_image_ref", "base_image_layout", "suite_path"})
 _MAX_REL_PATH_BYTES = 1024
 _MAX_IMAGE_REF_LEN = 512
 _MAX_REQUIRED_FILES = 10_000
@@ -41,6 +41,10 @@ def harbor_context_tool_schema() -> dict[str, Any]:
                 "maxItems": _MAX_REQUIRED_FILES,
             },
             "base_image_ref": {"type": "string", "minLength": 1, "maxLength": _MAX_IMAGE_REF_LEN},
+            "base_image_layout": {
+                "type": "string", "minLength": 1, "maxLength": _MAX_REL_PATH_BYTES,
+                "description": "OCI layout path; it must be among required_files.",
+            },
             "suite_path": {"type": "string", "minLength": 1, "maxLength": _MAX_REL_PATH_BYTES},
         },
         "required": ["schema_version", "context_root", "dockerfile_path"],
@@ -122,6 +126,11 @@ def validate_harbor_context(raw: Any) -> dict[str, Any]:
         ):
             raise ValueError("harbor_context.base_image_ref must be a valid image reference without whitespace")
         out["base_image_ref"] = cleaned_ref
+
+    if "base_image_layout" in raw:
+        out["base_image_layout"] = _validate_rel_path(
+            raw["base_image_layout"], field_name="harbor_context.base_image_layout", allow_dot=False
+        )
 
     if "suite_path" in raw:
         out["suite_path"] = _validate_rel_path(

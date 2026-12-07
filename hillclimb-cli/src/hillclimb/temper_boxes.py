@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from typing import Any, TypeVar
 
@@ -20,6 +20,7 @@ __all__ = [
     "ALLOWED_PREDICATE_FIELDS",
     "ALLOWED_PREDICATE_OPS",
     "DEFAULT_WAKE_MAX_FIRES",
+    "FLEET_ROWS_TEMPLATE",
     "MAX_TEMPER_BOXES",
     "MIN_WAKE_COOLDOWN_SECONDS",
     "BoxIntent",
@@ -48,6 +49,13 @@ MAX_TEMPER_BOXES, MIN_WAKE_COOLDOWN_SECONDS, DEFAULT_WAKE_MAX_FIRES = 64, 15, 5
 MAX_TEMPER_DELIVERY_RECEIPTS = 2048
 MAX_TEMPER_FIRING_EVENTS = 128
 ALLOWED_ACTIONS: frozenset[str] = frozenset({"notify_user", "wake_agent", "render_panel"})
+FLEET_ROWS_TEMPLATE = "fleet_rows"
+DEFAULT_FLEET_ROW_COLUMNS = (
+    "run", "state", "elapsed", "wall_cap", "wall_progress",
+    "spend", "spend_cap", "spend_progress", "score", "freshness", "models",
+)
+_FLEET_ROW_SELECTIONS = ("all", "active", "completed")
+_FLEET_ROW_LAYOUTS = ("wrap", "compact")
 _OP_ALIASES: Mapping[str, str] = {
     "gt": "gt", ">": "gt", "gte": "gte", ">=": "gte", "lt": "lt", "<": "lt", "lte": "lte", "<=": "lte",
     "eq": "eq", "==": "eq", "ne": "ne", "!=": "ne", "contains": "contains", "in": "in",
@@ -253,7 +261,7 @@ class TemperBoxState:
         return _to_wire_dict(self)
 
 
-_TEMPLATES: Mapping[str, TemplateSpec] = {
+_TEMPLATES: dict[str, TemplateSpec] = {
     row[0]: TemplateSpec(*row)
     for row in (
         ("stall_watchdog", "watcher", "Stall Watchdog", "Alert/wake when an active run makes no progress for stall_seconds.", ("notify_user", "wake_agent"), 60, DEFAULT_WAKE_MAX_FIRES, {"stall_seconds": 120.0}, {"stall_seconds": {"type": "number", "minimum": 1.0}}),
@@ -268,12 +276,46 @@ _TEMPLATES: Mapping[str, TemplateSpec] = {
         ("slot_telemetry", "panel", "Slot Telemetry", "Live per-slot telemetry table showing turns, tokens, cache hit %, score, and action.", ("render_panel",), 0, None, {"max_rows": 8}, {"max_rows": {"type": "integer", "minimum": 1, "maximum": 32}}),
         ("budget_burn", "panel", "Budget Burn", "Live USD budget progress bar, burn %, remaining cap, and token total.", ("render_panel",), 0, None, {"bar_width": 20}, {"bar_width": {"type": "integer", "minimum": 4, "maximum": 60}}),
         ("custom_card", "panel", "Custom Card", "Declarative key/value panel projecting allowlisted observation fields.", ("render_panel",), 0, None, {"fields": [dict(item) for item in _DEFAULT_CARD_FIELDS]}, {"fields": {"type": "array", "maxItems": 16}}),
+        (
+            FLEET_ROWS_TEMPLATE, "panel", "Temper Fleet",
+            "A fleet-scoped row layout over qualified run observations.", ("render_panel",), 0, None,
+            {
+                "version": 1, "source": "fleet", "selection": "all", "layout": "wrap",
+                "columns": ["run", "state", "wall_progress", "spend_progress", "score", "models", "freshness"],
+            },
+            {
+                "version": {"type": "integer", "const": 1},
+                "source": {"type": "string", "const": "fleet"},
+                "selection": {"type": "string", "enum": list(_FLEET_ROW_SELECTIONS)},
+                "layout": {"type": "string", "enum": list(_FLEET_ROW_LAYOUTS)},
+                "columns": {
+                    "type": "array", "minItems": 1, "maxItems": len(DEFAULT_FLEET_ROW_COLUMNS),
+                    "uniqueItems": True,
+                    "items": {"type": "string", "enum": list(DEFAULT_FLEET_ROW_COLUMNS)},
+                },
+            },
+        ),
     )
 }
 
 
+def set_fleet_row_columns(columns: tuple[str, ...]) -> None:
+    """Publish the local renderer's field catalog for schema discovery and validation."""
+    spec = _TEMPLATES[FLEET_ROWS_TEMPLATE]
+    current = spec.param_schema["columns"]
+    if not set(current["items"]["enum"]).issubset(columns):
+        raise ValueError("Reloaded fleet panel must retain the currently supported columns")
+    _TEMPLATES[FLEET_ROWS_TEMPLATE] = replace(
+        spec,
+        param_schema={
+            **spec.param_schema,
+            "columns": {**current, "maxItems": len(columns), "items": {"type": "string", "enum": list(columns)}},
+        },
+    )
+
+
 def list_temper_box_templates() -> list[dict[str, Any]]:
-    """Return metadata schemas for all 10 curated Temper Box templates."""
+    """Return metadata schemas for the curated Temper Box templates."""
     return [spec.to_dict() for spec in _TEMPLATES.values()]
 
 
@@ -401,6 +443,27 @@ def _validate_template_params(template: str, raw_params: Mapping[str, Any]) -> d
         key, lo, hi = ("max_rows", 1, 32) if template == "slot_telemetry" else ("bar_width", 4, 60)
         return {key: _require_int(merged.get(key), f"params.{key}", minimum=lo, maximum=hi)}
 
+    if template == FLEET_ROWS_TEMPLATE:
+        _require_int(merged["version"], "params.version", minimum=1, maximum=1)
+        if merged["source"] != "fleet":
+            raise TemperBoxValidationError("params.source must be 'fleet'")
+        if merged["selection"] not in _FLEET_ROW_SELECTIONS:
+            raise TemperBoxValidationError("params.selection must be all, active, or completed")
+        if merged["layout"] not in _FLEET_ROW_LAYOUTS:
+            raise TemperBoxValidationError("params.layout must be wrap or compact")
+        columns = merged["columns"]
+        allowed_columns = spec.param_schema["columns"]["items"]["enum"]
+        if not isinstance(columns, list) or not 1 <= len(columns) <= len(allowed_columns):
+            raise TemperBoxValidationError(
+                f"params.columns must contain 1..{len(allowed_columns)} items"
+            )
+        for column in columns:
+            if column not in allowed_columns:
+                raise TemperBoxValidationError(f"params.columns contains unsupported field {column!r}")
+        if len(set(columns)) != len(columns):
+            raise TemperBoxValidationError("params.columns must not contain duplicate fields")
+        return {**merged, "columns": list(columns)}
+
     raw_fields = merged.get("fields")
     if not isinstance(raw_fields, list) or not raw_fields or len(raw_fields) > 16:
         raise TemperBoxValidationError("params.fields must contain 1..16 items")
@@ -469,6 +532,12 @@ def validate_temper_box_spec(
         resolved_max_fires = None
     else:
         resolved_max_fires = _require_int(max_fires, "max_fires", minimum=1, maximum=10_000)
+
+    if template == FLEET_ROWS_TEMPLATE:
+        if clean_run_id is not None:
+            raise TemperBoxValidationError("fleet_rows applies to the fleet and cannot specify run_id")
+        if resolved_actions != ("render_panel",) or resolved_cooldown or resolved_max_fires is not None:
+            raise TemperBoxValidationError("fleet_rows supports only render_panel without a cooldown or fire limit")
 
     if params is not None and not isinstance(params, Mapping):
         raise TemperBoxValidationError("params must be a JSON object")

@@ -7,10 +7,30 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable
 
 from prompt_toolkit.output import Output
 
+__all__ = ["copy_terminal_text", "is_model_reply", "model_reply_at"]
+
 _OSC52_MAX_BYTES = 72_000
+
+
+def is_model_reply(entry: str) -> bool:
+    if entry.startswith("Pi  "):
+        return bool(entry[4:].strip())
+    return entry.startswith("✦ ") and bool(entry[2:].strip())
+
+
+def model_reply_at(entries: Iterable[str], position: int) -> str | None:
+    """Resolve a clipboard reply using offsets in the currently visible transcript."""
+    start = 0
+    for entry in entries:
+        end = start + len(entry)
+        if start <= position <= end:
+            return entry if is_model_reply(entry) else None
+        start = end + 2
+    return None
 
 
 def copy_terminal_text(text: str, output: Output) -> str:

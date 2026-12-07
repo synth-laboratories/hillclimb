@@ -26,6 +26,8 @@ from ..request import (
     RUN_REQUEST_SCHEMA_V2,
     ExecutionMode,
     RequestRefusalError,
+    ResolvedRunPlan,
+    RunRequest,
     TargetKind,
     plan_run,
     run_request_from_mapping,
@@ -573,6 +575,78 @@ class RunManager:
                 self._clear_live(run_id)
                 raise
 
+    def _resolve_v2_launch(
+        self, body: Mapping[str, Any],
+    ) -> tuple[RunRequest, ResolvedRunPlan, bool]:
+        try:
+            v2_req = run_request_from_mapping(body)
+            if not self.config.loopback and v2_req.execution_mode is not ExecutionMode.LIVE:
+                raise SwarmsHttpError(422, code="live_execution_required", title="Live execution required", detail="Only live execution is supported for new runs.")
+            if self.config.loopback and v2_req.execution_mode is ExecutionMode.LIVE:
+                from dataclasses import replace
+
+                v2_req = replace(v2_req, execution_mode=ExecutionMode.LOOPBACK)
+            target = v2_req.affordances.target if v2_req.affordances else None
+            sandbox_order = None
+            if target is not None and target.kind is TargetKind.HARBOR:
+                sandbox_order = ("docker", *(name for name in DEFAULT_SANDBOX_BACKENDS if name != "docker"))
+            resolved_plan = plan_run(v2_req, available_sandboxes=sandbox_order)
+            require_shipped_algorithm(resolved_plan.algorithm)
+        except RequestRefusalError as refusal:
+            raise SwarmsHttpError(
+                422,
+                code=refusal.code,
+                title="RunRequest validation refused",
+                detail=str(refusal),
+                extra={"violations": [item.to_dict() for item in refusal.violations]},
+            ) from refusal
+
+        is_loopback = resolved_plan.execution_mode in (ExecutionMode.LOOPBACK, ExecutionMode.SYNTHETIC)
+        if (
+            not is_loopback
+            and resolved_plan.target is not None
+            and resolved_plan.target.kind is TargetKind.HARBOR
+            and resolved_plan.sandbox_backend == "modal"
+            and find_spec("modal") is None
+        ):
+            raise SwarmsHttpError(
+                422, code="modal_sdk_unavailable", title="Modal sandbox unavailable",
+                detail="The gateway Python environment does not have the Modal SDK installed.",
+            )
+
+        return v2_req, resolved_plan, is_loopback
+
+    def preflight_run(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Resolve the launch plan without entering the idempotency or execution paths."""
+        result: dict[str, Any] = {"schema_version": "synth.run-preflight.v1"}
+        try:
+            if body.get("schema_version") != RUN_REQUEST_SCHEMA_V2:
+                raise SwarmsHttpError(
+                    422,
+                    code="run_request_v2_required",
+                    title="RunRequest v2 required",
+                    detail=f"Local preflight requires schema_version={RUN_REQUEST_SCHEMA_V2!r}.",
+                )
+            _, plan, _ = self._resolve_v2_launch(body)
+        except SwarmsHttpError as refusal:
+            if refusal.status != 422:
+                raise
+            return {
+                **result,
+                "admissible": False,
+                "refusals": [{
+                    "code": refusal.code,
+                    "detail": refusal.detail,
+                    **refusal.extra,
+                }],
+            }
+        return {
+            **result,
+            "admissible": True,
+            "refusals": [],
+            "resolved_plan": plan.to_dict(),
+        }
+
     def launch_run(
         self, body: Mapping[str, Any], *, idempotency_key: str | None = None
     ) -> tuple[int, dict[str, Any], bool]:
@@ -601,41 +675,7 @@ class RunManager:
     ) -> tuple[int, dict[str, Any], bool]:
 
         if body.get("schema_version") == RUN_REQUEST_SCHEMA_V2:
-            try:
-                v2_req = run_request_from_mapping(body)
-                if not self.config.loopback and v2_req.execution_mode is not ExecutionMode.LIVE:
-                    raise SwarmsHttpError(422, code="live_execution_required", title="Live execution required", detail="Only live execution is supported for new runs.")
-                if self.config.loopback and v2_req.execution_mode is ExecutionMode.LIVE:
-                    from dataclasses import replace
-
-                    v2_req = replace(v2_req, execution_mode=ExecutionMode.LOOPBACK)
-                target = v2_req.affordances.target if v2_req.affordances else None
-                sandbox_order = None
-                if target is not None and target.kind is TargetKind.HARBOR:
-                    sandbox_order = ("docker", *(name for name in DEFAULT_SANDBOX_BACKENDS if name != "docker"))
-                resolved_plan = plan_run(v2_req, available_sandboxes=sandbox_order)
-                require_shipped_algorithm(resolved_plan.algorithm)
-            except RequestRefusalError as refusal:
-                raise SwarmsHttpError(
-                    422,
-                    code=refusal.code,
-                    title="RunRequest validation refused",
-                    detail=str(refusal),
-                ) from refusal
-
-            is_loopback = resolved_plan.execution_mode in (ExecutionMode.LOOPBACK, ExecutionMode.SYNTHETIC)
-            if (
-                not is_loopback
-                and resolved_plan.target is not None
-                and resolved_plan.target.kind is TargetKind.HARBOR
-                and resolved_plan.sandbox_backend == "modal"
-                and find_spec("modal") is None
-            ):
-                raise SwarmsHttpError(
-                    422, code="modal_sdk_unavailable", title="Modal sandbox unavailable",
-                    detail="The gateway Python environment does not have the Modal SDK installed.",
-                )
-
+            v2_req, resolved_plan, is_loopback = self._resolve_v2_launch(body)
             run_uuid = new_uuid7()
             run_id, thread_id, sandbox_id = new_wire_id("run"), new_wire_id("thr"), new_wire_id("sbx")
             now = utc_now_rfc3339()

@@ -32,6 +32,7 @@ from ..temper.authority import (
     state_to_snapshot,
 )
 from ..temper_boxes import (
+    FLEET_ROWS_TEMPLATE,
     BoxReceipt,
     OwnerKind,
     TemperBoxState,
@@ -45,11 +46,13 @@ from ..tui_synth_v1 import SynthV1FleetDirectory, SynthV1RunSource
 __all__ = [
     "commit_local_temper_box_step",
     "create_temper_box",
+    "fleet_box_db_path",
     "format_http_error",
     "http_box_request",
     "list_temper_box_templates_tool",
     "list_temper_boxes_tool",
     "manage_temper_box",
+    "read_fleet_temper_boxes",
     "read_local_temper_boxes",
 ]
 
@@ -104,6 +107,27 @@ def _box_db_path(bridge: Any) -> Path:
     if canonical_db.is_file():
         return canonical_db
     return Path.home() / ".hillclimb" / "temper_boxes.sqlite"
+
+
+def fleet_box_db_path(bridge: Any) -> Path:
+    """Return the SQLite store holding global `fleet_rows` Temper Fleet definitions."""
+    if bridge._temper_boxes_db is not None:
+        return bridge._temper_boxes_db
+    return resolve_temper_boxes_db_path().with_name("temper_fleet_boxes.db")
+
+
+def _notify_fleet_boxes_changed(bridge: Any) -> None:
+    hook = getattr(bridge._hooks, "on_fleet_temper_boxes_changed", None)
+    if callable(hook):
+        hook()
+
+
+def _fleet_box_dicts(bridge: Any) -> list[dict[str, Any]]:
+    return [
+        {**item, "storage": "local_tui", "evaluated_by": "tui_client"}
+        for item in SqliteTemperBoxRepository(fleet_box_db_path(bridge)).list_box_dicts(include_global=True)
+        if item.get("template") == FLEET_ROWS_TEMPLATE and item.get("run_id") is None
+    ]
 
 
 def _fleet_runs_safe(bridge: Any) -> tuple[RunSummary, ...]:
@@ -318,8 +342,22 @@ def http_box_request(
 
 
 def read_local_temper_boxes(bridge: Any, run_id: Optional[str]) -> tuple[TemperBoxSnapshot, ...]:
-    """Read Temper Boxes from the local SQLite store only if it already exists."""
-    return list_local_sqlite_boxes_for_run(run_id, db_path=_box_db_path(bridge), include_global=True)
+    """Read run Temper Boxes from the local SQLite store, excluding fleet definitions."""
+    return tuple(
+        box
+        for box in list_local_sqlite_boxes_for_run(run_id, db_path=_box_db_path(bridge), include_global=True)
+        if box.template != FLEET_ROWS_TEMPLATE
+    )
+
+
+def read_fleet_temper_boxes(bridge: Any) -> tuple[TemperBoxSnapshot, ...]:
+    """Read global fleet definitions from the TUI's Temper store in creation order."""
+    repository = SqliteTemperBoxRepository(fleet_box_db_path(bridge))
+    return tuple(
+        box
+        for box in repository.list_boxes(include_global=True)
+        if box.template == FLEET_ROWS_TEMPLATE and box.run_id is None
+    )
 
 
 def commit_local_temper_box_step(
@@ -338,6 +376,8 @@ def list_temper_box_templates_tool(bridge: Any, args: Mapping[str, Any]) -> dict
         tpls = TemperBoxAuthority(db_path=db_path).list_templates(tpl_target)
     finally:
         tpl_target.close()
+    tpls = [t for t in tpls if t.get("name") != FLEET_ROWS_TEMPLATE]
+    tpls += [t for t in list_temper_box_templates() if t["name"] == FLEET_ROWS_TEMPLATE]
     if cat in {"watcher", "panel"}:
         tpls = [t for t in tpls if t.get("category") == cat]
     elif cat != "all":
@@ -356,6 +396,11 @@ def list_temper_boxes_tool(bridge: Any, args: Mapping[str, Any]) -> dict[str, An
             raw_rid = source_run_reference(active)
 
     db_path = _box_db_path(bridge)
+    if scope == "fleet":
+        if raw_rid is not None:
+            raise ValueError("scope='fleet' cannot specify run_id")
+        items = _fleet_box_dicts(bridge)
+        return {"count": len(items), "items": items}
     authority = TemperBoxAuthority(db_path=db_path)
     if raw_rid is not None:
         target = _temper_box_store_for_run(bridge, raw_rid)
@@ -382,6 +427,8 @@ def list_temper_boxes_tool(bridge: Any, args: Mapping[str, Any]) -> dict[str, An
         {**item, "storage": storage.value, "evaluated_by": _mcp_evaluator_label(evaluated_by)}
         for item, storage, evaluated_by in rows
     ]
+    if raw_rid is None and fleet_box_db_path(bridge) != db_path:
+        merged.extend(_fleet_box_dicts(bridge))
     enriched = _overlay_live_box_liveness(bridge, merged)
     return {"count": len(enriched), "items": enriched}
 
@@ -392,7 +439,12 @@ def create_temper_box(bridge: Any, args: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("create_temper_box requires template")
     obs = bridge._hooks.get_observation()
     raw_rid = args.get("run_id")
-    if raw_rid is None:
+    is_fleet = template == FLEET_ROWS_TEMPLATE
+    if is_fleet:
+        if raw_rid is not None and str(raw_rid).strip():
+            raise ValueError("fleet_rows applies to the fleet and cannot specify run_id")
+        run_id = None
+    elif raw_rid is None:
         if obs is not None:
             run_id = obs.summary.run_reference
         elif (active_src := bridge._hooks.get_active_source()) is not None:
@@ -402,8 +454,12 @@ def create_temper_box(bridge: Any, args: Mapping[str, Any]) -> dict[str, Any]:
     else:
         run_id = str(raw_rid).strip() or None
     fields = _extract_box_mutable_fields(args)
-    target = _temper_box_store_for_run(bridge, run_id, require_controls=True)
-    authority = TemperBoxAuthority(db_path=_box_db_path(bridge))
+    target = (
+        resolve_temper_box_target(None, db_path=fleet_box_db_path(bridge))
+        if is_fleet
+        else _temper_box_store_for_run(bridge, run_id, require_controls=True)
+    )
+    authority = TemperBoxAuthority(db_path=target.db_path)
     try:
         created, storage, evaluated_by = authority.create_box(
             target,
@@ -421,6 +477,8 @@ def create_temper_box(bridge: Any, args: Mapping[str, Any]) -> dict[str, Any]:
     if storage is TemperBoxStorage.LOCAL_TUI:
         bridge._used_local_box_store = True
         _notify_local_boxes_mutated(bridge)
+    if is_fleet:
+        _notify_fleet_boxes_changed(bridge)
     return {**created, "storage": storage.value, "evaluated_by": _mcp_evaluator_label(evaluated_by)}
 
 
@@ -437,7 +495,15 @@ def manage_temper_box(bridge: Any, args: Mapping[str, Any]) -> dict[str, Any]:
 
     db_path = _box_db_path(bridge)
     existing_local = SqliteTemperBoxRepository(db_path).get_box(box_id)
+    fleet_db_path = fleet_box_db_path(bridge)
+    fleet_box = (
+        existing_local if fleet_db_path == db_path
+        else SqliteTemperBoxRepository(fleet_db_path).get_box(box_id)
+    )
+    is_fleet = fleet_box is not None and fleet_box.template == FLEET_ROWS_TEMPLATE
     explicit_rid = str(args.get("run_id") or "").strip() or None
+    if is_fleet and explicit_rid is not None:
+        raise ValueError("fleet_rows applies to the fleet and cannot specify run_id")
     owning_rid = explicit_rid
     if owning_rid is None and existing_local is not None and existing_local.run_id:
         owning_rid = existing_local.run_id
@@ -450,9 +516,13 @@ def manage_temper_box(bridge: Any, args: Mapping[str, Any]) -> dict[str, Any]:
                 else matched_snap.run_id
             )
 
-    target = _temper_box_store_for_run(bridge, owning_rid, require_controls=True)
-    authority = TemperBoxAuthority(db_path=db_path)
-    prefer_local = existing_local is not None
+    target = (
+        resolve_temper_box_target(None, db_path=fleet_db_path)
+        if is_fleet
+        else _temper_box_store_for_run(bridge, owning_rid, require_controls=True)
+    )
+    authority = TemperBoxAuthority(db_path=target.db_path)
+    prefer_local = is_fleet or existing_local is not None
     try:
         if action == "delete":
             result, storage, evaluated_by = authority.delete_box(
@@ -500,4 +570,6 @@ def manage_temper_box(bridge: Any, args: Mapping[str, Any]) -> dict[str, Any]:
     if storage is TemperBoxStorage.LOCAL_TUI:
         bridge._used_local_box_store = True
         _notify_local_boxes_mutated(bridge)
+    if is_fleet:
+        _notify_fleet_boxes_changed(bridge)
     return {**result, "storage": storage.value, "evaluated_by": _mcp_evaluator_label(evaluated_by)}

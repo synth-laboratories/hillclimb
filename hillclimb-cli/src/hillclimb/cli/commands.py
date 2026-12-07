@@ -29,6 +29,7 @@ from ..hold_status import build_hold, format_hold_lines
 from ..logs import (
     ExitCode,
     TERMINAL_STATUSES,
+    PreflightCode,
     PreflightError,
     exit_code_for_status,
     headless_exit_code,
@@ -280,6 +281,10 @@ def _execute(arguments: argparse.Namespace) -> int:
         return execute_auth(arguments, operation, json_mode)
     if operation == "bench":
         return bench.execute(arguments, json_mode=json_mode)
+    if operation == "stream":
+        from ..panel_streams.command import execute
+
+        return execute(arguments)
     if operation == "update":
         _result(launcher.update(arguments.source))
         return int(ExitCode.COMPLETED)
@@ -393,7 +398,7 @@ def _execute(arguments: argparse.Namespace) -> int:
         if arguments.url is None and run_id is None:
             run_id = _discover_single_run()
         if run_id is not None and run_id.version != 7:
-            raise PreflightError("run ID must be a UUIDv7")
+            raise PreflightError("run ID must be a UUIDv7", code=PreflightCode.RUN_ID_NOT_UUIDV7)
         with open_run_client(
             run_id=run_id,
             directory=arguments.directory,
@@ -555,7 +560,7 @@ def _execute(arguments: argparse.Namespace) -> int:
     else:
         raise PreflightError(f"`hillclimb {operation}` requires a run_id or --url")
     if run_id is not None and run_id.version != 7:
-        raise PreflightError("run ID must be a UUIDv7")
+        raise PreflightError("run ID must be a UUIDv7", code=PreflightCode.RUN_ID_NOT_UUIDV7)
     run = Run.locate(run_id, arguments.directory) if run_id is not None else None
     launch_fn = _resolve_launch()
     if operation in {"run", "eval"}:

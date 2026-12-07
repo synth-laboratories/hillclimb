@@ -24,6 +24,7 @@ from ..tui_sources import observe_run_source
 from ..tui_synth_v1 import SynthV1RunSource
 from ..tui_theme import rich_lines_to_ansi
 from .app_commands import run_and_drain_queue
+from .app_fleet import fleet_panel_visible, render_fleet_pane
 from .app_context import TuiSessionContext
 from .app_controller import (
     _live_slots_fingerprint,
@@ -637,6 +638,8 @@ async def refresh_loop(ctx: TuiSessionContext) -> None:
                 rendered_any, last_memo_box_rev = _render_pi_panes(
                     ctx, obs_cur, cols_now, last_memo_box_rev
                 )
+                if fleet_panel_visible(ctx):
+                    rendered_any = render_fleet_pane(ctx, cols_now) or rendered_any
             else:
                 rendered_any = _render_classic_panes(ctx, obs_cur, cols_now)
 

@@ -130,8 +130,30 @@ class RunStatusKind(StrEnum):
     CAP_REACHED = "cap_reached"
 
 
+class PreflightCode(StrEnum):
+    """Typed causes of a refused preflight; JSON receipts carry the value as ``error.code``."""
+
+    INVALID_REQUEST = "invalid_request"
+    RUN_ID_NOT_UUIDV7 = "run_id_not_uuidv7"
+    SHOAL_ORIGIN_UNKNOWN = "shoal_origin_unknown"
+    SHOAL_GRANT_MISSING = "shoal_grant_missing"
+
+
+# JSON-mode exit codes, from the CLI's existing taxonomy: 2 usage/request, 3 credentials.
+PREFLIGHT_JSON_EXIT_CODES: Mapping[PreflightCode, int] = {
+    PreflightCode.INVALID_REQUEST: 2,
+    PreflightCode.RUN_ID_NOT_UUIDV7: 2,
+    PreflightCode.SHOAL_ORIGIN_UNKNOWN: 2,
+    PreflightCode.SHOAL_GRANT_MISSING: 3,
+}
+
+
 class PreflightError(HillclimbError):
     """Raised when CLI configuration, arguments, or preflight checks fail."""
+
+    def __init__(self, message: str, *, code: PreflightCode = PreflightCode.INVALID_REQUEST) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)

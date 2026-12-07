@@ -10,12 +10,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import json
 import logging
 import math
 from pathlib import Path
+from threading import Event
 import time  # noqa: F401
 from typing import Any, Optional
-import uuid
 
 import httpx
 
@@ -24,7 +25,7 @@ from ..client import HillclimbError
 from ..diagnostics_log import format_diagnostic_fields
 from ..gateway_observation import ObservationRateLimit
 from ..launcher import OptimizerType
-from ..logs import PreflightError
+from ..panel_streams.operator import STREAM_PANEL_TOOL_NAMES, STREAM_PANEL_TOOLS, StreamPanelOperator
 from ..temper.authority import (
     canonical_run_id_set,
     list_local_sqlite_boxes_for_run,
@@ -35,30 +36,31 @@ from ..tui_model import QualifiedRunId, RunObservation, RunSummary, TemperBoxSna
 from ..tui_sources import (
     MultiSourceFleetManager, find_fleet_run, observe_run_source, source_run_reference,
 )
-from ..tui_synth_v1 import SynthV1FleetDirectory, SynthV1RunSource, _parse_snapshot_summary
+from ..tui_synth_v1 import SynthV1RunSource
 from .approval_modal import ApprovalDecision, ApprovalRequest
+from .harness_tools import HARNESS_COMMAND_SPEC, parse_harness_exec_args, run_harness_command
 from .layout_state import LAYOUT_TOOL_NAMES, LAYOUT_TOOL_SPECS, panel_toggle_spec
 from .mcp_backend_handlers import (
     connect_provider,
     list_cloud_backends,
     list_cloud_files_tool,
     list_cloud_launch_choices_tool,
-    resolve_cloud_bundle_input_files,
     resolve_upload_destination,
     set_cloud_backend,
     stage_cloud_bundle_tool,
     upload_cloud_files_tool,
 )
-from .mcp_bridge_launch import launch_run_tool, post_v2_launch
+from .mcp_bridge_launch import launch_run_tool
 from .mcp_temper_handlers import (
     _box_db_path,
     commit_local_temper_box_step,
     create_temper_box,
-    format_http_error,
+    fleet_box_db_path,
     http_box_request,
     list_temper_box_templates_tool,
     list_temper_boxes_tool,
     manage_temper_box,
+    read_fleet_temper_boxes,
     read_local_temper_boxes,
 )
 from .mcp_tool_specs import (
@@ -135,6 +137,9 @@ class TuiClientHooks:
     manage_layout_preset: Optional[Callable[[Mapping[str, Any]], dict[str, Any]]] = None
     manage_pinned_cards: Optional[Callable[[Mapping[str, Any]], dict[str, Any]]] = None
     on_run_launched: Optional[Callable[[RunSummary], None]] = None
+    on_fleet_temper_boxes_changed: Optional[Callable[[], None]] = None
+    reload_temper_panel: Optional[Callable[[], dict[str, Any]]] = None
+    stream_panel_operator: StreamPanelOperator | None = None
     request_approval: Optional[Callable[[str, str], bool]] = None
     request_approval_full: Optional[Callable[[ApprovalRequest], ApprovalDecision]] = None
     approval_mode: Optional[Callable[[], str]] = None
@@ -162,6 +167,7 @@ class TuiMcpBridge:
         self._file_tools = tuple(tool_spec(*spec) for spec in FILE_TOOL_SPECS) if self._workspace else ()
         self._workspace_access_tools = (
             (
+                tool_spec(*HARNESS_COMMAND_SPEC),
                 tool_spec(
                     "request_workspace_access",
                     "Request session-only read and Cloud bundle access to a specific existing directory. "
@@ -184,10 +190,25 @@ class TuiMcpBridge:
         self._rebuild_tools()
 
     def _rebuild_tools(self) -> None:
+        stream_tools = (
+            tuple(tool_spec(*spec) for spec in STREAM_PANEL_TOOLS)
+            if getattr(self._hooks, "stream_panel_operator", None) is not None else ()
+        )
+        reload_tools = (
+            (tool_spec(
+                "reload_temper_panel",
+                "Load the bundled Temper Fleet Python renderer from disk in dev mode. "
+                "Return the available columns after reloading the running panel.",
+                {},
+            ),)
+            if self._dev_mode and self._hooks.reload_temper_panel is not None else ()
+        )
         self._tools = (
             *LAYOUT_TOOL_SPECS,
             *self._exit_tools,
             *build_tool_specs(),
+            *reload_tools,
+            *stream_tools,
             *self._cloud_backend_tools,
             *RUN_LOG_TOOL_SPECS,
             *self._file_tools,
@@ -215,7 +236,7 @@ class TuiMcpBridge:
 
     @property
     def dev_mode(self) -> bool:
-        """Whether developer mode (Synth Cloud backend selection tools) is enabled."""
+        """Whether developer mode is enabled."""
         return self._dev_mode
 
     def set_dev_mode(self, enabled: bool) -> None:
@@ -260,9 +281,16 @@ class TuiMcpBridge:
     def _box_db_path(self) -> Path:
         return _box_db_path(self)
 
+    def _fleet_box_db_path(self) -> Path:
+        return fleet_box_db_path(self)
+
     def read_local_temper_boxes(self, run_id: Optional[str]) -> tuple[TemperBoxSnapshot, ...]:
-        """Read Temper Boxes from the local SQLite store only if it already exists."""
+        """Read run Temper Boxes from the local SQLite store only if it already exists."""
         return read_local_temper_boxes(self, run_id)
+
+    def read_fleet_temper_boxes(self) -> tuple[TemperBoxSnapshot, ...]:
+        """Read global fleet definitions from the TUI's Temper store in creation order."""
+        return read_fleet_temper_boxes(self)
 
     def _merged_observation_boxes(self, obs: RunObservation) -> tuple[TemperBoxSnapshot, ...]:
         local_snaps = self.read_local_temper_boxes(obs.summary.run_reference)
@@ -421,9 +449,6 @@ class TuiMcpBridge:
     def _list_tasks(self, args: Mapping[str, Any]) -> dict[str, Any]:
         return list_tasks_tool(args)
 
-    def _post_v2_launch(self, fleet_dir: SynthV1FleetDirectory, args: Mapping[str, Any]) -> Any:
-        return post_v2_launch(fleet_dir, args)
-
     def _launch_run(self, args: Mapping[str, Any]) -> dict[str, Any]:
         return launch_run_tool(self, args)
 
@@ -486,6 +511,27 @@ class TuiMcpBridge:
             "duration": "session",
         }
 
+    def _run_harness_command(self, args: Mapping[str, Any], cancel_event: Event | None) -> dict[str, Any]:
+        workspace = self._workspace
+        assert workspace is not None
+        argv, timeout, network = parse_harness_exec_args(args)
+        cwd = workspace.resolve(args.get("cwd", "."), allow_grants=True)
+        if not cwd.is_dir():
+            raise ValueError("cwd must name an existing directory")
+        if self._hooks.approval_mode is None or self._hooks.approval_mode() != "yolo":
+            decision = self._request_user_approval(ApprovalRequest(
+                title="Run coding harness command?",
+                body=f"{str(cwd)!r}\nNetwork {'on' if network else 'off'}\n\n"
+                     f"{json.dumps(argv, ensure_ascii=False)[:600]}",
+                scope_key="tool:harness_exec",
+            ))
+            if decision is None or not decision.approved:
+                raise ValueError("Permission denied for harness_exec")
+        return run_harness_command(
+            argv, cwd=cwd, workspace=workspace.root, network=network, timeout_seconds=timeout,
+            cancel=cancel_event,
+        )
+
     def _build_tool_approval_request(self, name: str, args: Mapping[str, Any], *, mode: str) -> ApprovalRequest:
         if name == "upload_cloud_files":
             backend_name, backend_url = resolve_upload_destination(self)
@@ -497,6 +543,9 @@ class TuiMcpBridge:
             path_text = str(args.get("path") or "")[:500]
             detail = f"{name}\nPath: {path_text}\nDestination: {destination}"
             scope_key = f"tool:upload_cloud_files:{backend_url}" if backend_url else "tool:upload_cloud_files"
+        elif name == "reload_temper_panel":
+            detail = "Load and execute the bundled Temper Fleet renderer from disk in this TUI."
+            scope_key = f"tool:{name}"
         else:
             target = args.get("path") or args.get("run_id") or args.get("box_id")
             detail = f"{name}\n{str(target)[:500]}" if target else name
@@ -508,12 +557,18 @@ class TuiMcpBridge:
             allow_always=mode == "manual",
         )
 
-    def call_tool(self, name: str, args: Mapping[str, Any]) -> dict[str, Any]:
+    def call_tool(
+        self, name: str, args: Mapping[str, Any], *, cancel_event: Event | None = None,
+    ) -> dict[str, Any]:
         """Execute one MCP tool deterministically and return a structured receipt dict."""
         if name not in self._tool_names:
             raise ValueError(f"unknown MCP tool: {name!r}")
+        if name == "reload_temper_panel" and args:
+            raise ValueError("reload_temper_panel takes no arguments")
         if name == "request_workspace_access":
             return self._request_workspace_access(args)
+        if name == "harness_exec":
+            return self._run_harness_command(args, cancel_event)
         if self._workspace is not None and name in self._file_tool_names:
             self._workspace.resolve(
                 args.get("path"),
@@ -530,12 +585,24 @@ class TuiMcpBridge:
             mutates = name in _MUTATING_TOOLS or (
                 name == "capture_panel" and str(args.get("format")).strip().lower() == "image"
             )
+            if name in {"manage_stream_temper", "watch_run_stream"} and args.get("action") == "status":
+                mutates = False
             if mode == "strict" or (mode == "manual" and mutates):
                 decision = self._request_user_approval(
                     self._build_tool_approval_request(name, args, mode=mode)
                 )
                 if decision is None or not decision.approved:
                     raise ValueError(f"Permission denied for {name}")
+        if name == "reload_temper_panel":
+            reload_panel = self._hooks.reload_temper_panel
+            if not self._dev_mode or reload_panel is None:
+                raise ValueError("Fleet panel source reload requires dev mode")
+            return reload_panel()
+        if name in STREAM_PANEL_TOOL_NAMES:
+            stream_operator = getattr(self._hooks, "stream_panel_operator", None)
+            if stream_operator is None:
+                raise ValueError("The panel stream service is not configured")
+            return stream_operator.call(name, args)
         if name in RUN_LOG_TOOL_NAMES:
             log_src, log_close = self._resolve_target_source(args.get("run_id") or None)
             try:

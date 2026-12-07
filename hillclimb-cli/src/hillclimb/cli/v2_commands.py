@@ -5,15 +5,20 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import sqlite3
 import sys
+import time
 from typing import Optional
 from uuid import UUID, uuid4
 
 from ..autoresearch.plan_runner import run_plan_autoresearch
 from ..client import Client, Command, Run, launch as _default_launch
 from ..config_toml import compile_plan_to_daemon_campaign
-from ..logs import ExitCode, PreflightError, exit_code_for_status, open_run_client
+from ..config_toml._common import OptimizerConfigError
+from ..config_toml.native_craftax import CRAFTAX_SUITE, ShoalOriginUnknown
+from ..logs import ExitCode, PreflightCode, PreflightError, exit_code_for_status, open_run_client
 from ..request import (
     Communication,
     ExecutionMode,
@@ -80,6 +85,38 @@ def apply_cli_v2_overrides(req: RunRequest, arguments: argparse.Namespace) -> Ru
     return out
 
 
+def _bind_craftax_wall_limit(campaign: dict, run: Run, wall_seconds: int) -> None:
+    """Keep the approved wall limit available to the detached daemon."""
+    run.directory.parent.mkdir(parents=True, exist_ok=True)
+    identity = campaign["run_id"]
+    database = run.directory.parent / f".craftax-wall-{identity}.sqlite"
+    try:
+        descriptor = os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as error:
+        raise PreflightError(f"Craftax run {identity} already has an admission deadline") from error
+    os.close(descriptor)
+    connection = None
+    try:
+        connection = sqlite3.connect(database)
+        with connection:
+            connection.execute(
+                "CREATE TABLE native_gateway_wall_deadlines "
+                "(run_key TEXT PRIMARY KEY, native_run_id TEXT NOT NULL, deadline_ms INTEGER NOT NULL)"
+            )
+            deadline_ms = time.time_ns() // 1_000_000 + wall_seconds * 1000
+            connection.execute(
+                "INSERT INTO native_gateway_wall_deadlines VALUES (?, ?, ?)",
+                (identity, identity, deadline_ms),
+            )
+    except sqlite3.Error as error:
+        database.unlink(missing_ok=True)
+        raise PreflightError(f"Could not persist the Craftax deadline for {identity}") from error
+    finally:
+        if connection is not None:
+            connection.close()
+    campaign["gateway_wall_policy"] = {"database": str(database.resolve()), "run_key": identity}
+
+
 def execute_v2_run(
     config_path: Path,
     arguments: argparse.Namespace,
@@ -102,12 +139,30 @@ def execute_v2_run(
             raise refusal.__cause__
         raise PreflightError(f"{refusal.code}: {refusal}") from refusal
 
+    native_craftax = plan.target is not None and plan.target.suite == CRAFTAX_SUITE
+    campaign = None
+    if native_craftax:
+        try:
+            campaign = compile_plan_to_daemon_campaign(plan, run_id=run_id, daemon=arguments.daemon)
+        except ShoalOriginUnknown as error:
+            raise PreflightError(str(error), code=PreflightCode.SHOAL_ORIGIN_UNKNOWN) from error
+        except OptimizerConfigError as error:
+            raise PreflightError(str(error)) from error
+
     if getattr(arguments, "dry_run", False):
+        projection = plan.to_dict()
+        if campaign is not None:
+            projection["native_campaign"] = {
+                "target": CRAFTAX_SUITE,
+                "proposer": "synth-inference",
+                "shoal_origin": campaign["runtime"]["craftax"]["role"]["proxy"]["upstream_origin"],
+                "cap_micros": campaign["cap_micros"],
+            }
         if json_mode or not sys.stdout.isatty():
-            _result(plan.to_dict())
+            _result(projection)
         else:
             print(f"ResolvedRunPlan ({plan.plan_digest_sha256[:19]}): {plan.rationale}")
-            _result(plan.to_dict())
+            _result(projection)
         return int(ExitCode.COMPLETED)
 
     run = Run.locate(run_id, getattr(arguments, "directory", None))
@@ -122,7 +177,15 @@ def execute_v2_run(
 
     import tempfile
 
-    campaign = compile_plan_to_daemon_campaign(plan, run_id=run_id)
+    if campaign is None:
+        campaign = compile_plan_to_daemon_campaign(plan, run_id=run_id)
+    else:
+        if not os.environ.get("SHOAL_API_KEY"):
+            raise PreflightError(
+                "Native Craftax launch requires a scoped Shoal grant in SHOAL_API_KEY",
+                code=PreflightCode.SHOAL_GRANT_MISSING,
+            )
+        _bind_craftax_wall_limit(campaign, run, plan.wall_time_seconds_max)
     run.directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w+", dir=run.directory.parent, suffix=".json") as tmp:
         tmp.write(json.dumps(campaign))

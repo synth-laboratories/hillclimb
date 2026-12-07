@@ -17,7 +17,7 @@ from ..tui_synth_v1 import SynthV1RunSource
 from .app_context import TuiSessionContext
 from .approval_modal import build_approval_popup
 from .commands import CancelRunCmd, PauseRunCmd, ResumeRunCmd, execute_lifecycle_command
-from .providers import list_picker_models, load_synth_config
+from . import codex_session as _codex_session
 from .workspace_tools import (
     APPROVAL_MODES,
     WorkspaceGrant,
@@ -300,9 +300,11 @@ def build_pi_modals(ctx: TuiSessionContext) -> PiModalWidgets:
 
     async def _choose_agent_model() -> str | None:
         route = ctx.pi_agent.route
-        active_provider = route.provider if route is not None else load_synth_config().default_provider
         current = route.model if route is not None else None
-        entries = list_picker_models(active_provider=active_provider, current_model=current)
+        entries = [
+            (model, True)
+            for model in dict.fromkeys([*([current] if current else []), *_codex_session.codex_operator_models()])
+        ]
         default_choice = (
             current
             if current is not None and any(m == current for m, _ in entries)

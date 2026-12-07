@@ -660,7 +660,11 @@ class SynthV1RunSource:
         try:
             resp = self._http.post(
                 f"/v1/runs/{self._run_id}/messages",
-                json={"kind": "directive", "text": cleaned, **({"recipient": recipient} if recipient != "run" else {})},
+                json={
+                    "kind": "directive",
+                    "text": cleaned,
+                    **({"recipient": recipient} if recipient != "run" else {}),
+                },
                 headers=self._mutation_headers(),
             )
         except httpx.HTTPError as exc:

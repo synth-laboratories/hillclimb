@@ -46,7 +46,6 @@ from ..tui_synth_v1 import (
     resolve_auth_token,
 )
 from ..tui_theme import TUI_STYLE, TerminalStyle, clear_terminal_title
-from . import agent_session as _agent_session
 from . import workspace_tools as _workspace_tools
 from .app_commands import run_and_drain_queue
 from .app_context import TuiSessionContext
@@ -70,7 +69,14 @@ from .app_hooks import (
     build_mcp_bridge,
     enqueue_external_prompt,
 )
+from .app_fleet import init_fleet_panel, wake_previews_on_reveal
 from .app_layout import build_root_layout, init_base_widgets
+from .app_operator_streams import (
+    close_stream_resources,
+    drain_stream_temper_inbox,
+    init_stream_state,
+    refresh_stream_panel,
+)
 from .app_panels import restore_rex_workspace
 from .app_refresh import refresh_loop
 from .app_status import (
@@ -85,6 +91,7 @@ from .app_status import (
 )
 from .app_stream import events_loop, refresh_previews
 from .approval_modal import ApprovalQueueController
+from . import codex_session as _codex_session
 from .cloud_backends import (
     env_dev_mode_enabled,
     identify_cloud_backend,
@@ -149,6 +156,8 @@ def _restore_agent_from_session(
         "history": saved_history,
         "usage": dict(saved_session.usage),
         "context_summary": saved_session.context_summary,
+        "codex_thread_id": saved_session.codex_thread_id,
+        "agent_handoff": saved_session.agent_handoff,
     }
     same_or_default_model = (
         agent_model is None
@@ -389,10 +398,14 @@ async def _run_tui_session(
     if rex_notice:
         ctx.transcript.append(f"Rex  {rex_notice} Using embedded panels.")
 
+    init_stream_state(ctx)
+    init_fleet_panel(ctx)
     pi_side_focus, selectable_side_focus = init_base_widgets(ctx)
     ctx.mcp_bridge = build_mcp_bridge(ctx)
     ctx.sync_local_boxes_now()
-    ctx.pi_agent = _agent_session.PiAgentSession(ctx.mcp_bridge, model=agent_model)
+    ctx.pi_agent = _codex_session.CodexOperatorSession(
+        ctx.mcp_bridge, workspace=workspace, model=agent_model, approval_mode=lambda: ctx.approval_mode,
+    )
     if saved_session is not None:
         _restore_agent_from_session(ctx, saved_session, agent_model=agent_model)
 
@@ -429,6 +442,8 @@ async def _run_tui_session(
         mouse_support=Condition(lambda: ctx.mouse_capture),
         min_redraw_interval=1 / 60,
         max_render_postpone_time=0.016,
+        # Terminal resizes redraw without applying a layout mutation.
+        before_render=wake_previews_on_reveal(ctx) if pi_autoresearch else None,
     )
     ctx.app = app
     install_synchronized_output(app)
@@ -443,6 +458,12 @@ async def _run_tui_session(
         ctx.track(app.create_background_task(refresh_loop(ctx)))
         if pi_autoresearch:
             ctx.track(app.create_background_task(refresh_previews(ctx)))
+        if ctx.stream_connection is not None:
+            ctx.track(app.create_background_task(refresh_stream_panel(ctx)))
+        if ctx.stream_temper_inbox is not None:
+            ctx.track(app.create_background_task(
+                drain_stream_temper_inbox(ctx, Path(ctx.stream_temper_inbox))
+            ))
         if (
             rex_panels is not None
             and rex_settings.restore
@@ -471,6 +492,8 @@ async def _run_tui_session(
                 task.cancel()
         if ctx.tracked_tasks:
             await asyncio.gather(*ctx.tracked_tasks, return_exceptions=True)
+        await close_stream_resources(ctx)
+        await asyncio.to_thread(ctx.pi_agent.close)
         write_osc_sequence(app.output, ctx.osc7501_emitter.clear_sequence())
         clear_terminal_title(app.output)
         if ctx.operator is not None:
@@ -592,24 +615,27 @@ def fleet_tui(
                 cloud_ep = SynthV1Endpoint(
                     url=url, origin=RunOrigin.CLOUD_SWARMS, auth_token=raw_env_token
                 )
-        if cloud_backend is not None:
+        cloud_selector = cloud_backend if cloud_backend is not None else cloud_url
+        if cloud_selector is not None:
             override_env = auth_token_env if auth_token_env != "SYNTH_API_KEY" else None
             resolved = resolve_cloud_backend(
-                cloud_backend, auth_token_env=override_env, require_credentials=True
+                cloud_selector,
+                auth_token_env=override_env,
+                require_credentials=cloud_backend is not None,
             )
             cloud_ep = resolved.endpoint
             cloud_auth_env_name = resolved.auth_token_env
             resolved_cloud_url = resolved.target.url
-        elif cloud_url is not None:
-            cloud_ep = SynthV1Endpoint(
-                url=cloud_url, origin=RunOrigin.CLOUD_SWARMS, auth_token=raw_env_token
-            )
         elif effective_dev_mode and cloud_ep is None:
             override_env = auth_token_env if auth_token_env != "SYNTH_API_KEY" else None
             resolved = resolve_cloud_backend("prod", auth_token_env=override_env)
             cloud_ep = resolved.endpoint
             cloud_auth_env_name = resolved.auth_token_env
             resolved_cloud_url = resolved.target.url
+        if url is None and cloud_ep is not None:
+            local_ep = SynthV1Endpoint(
+                url="http://127.0.0.1:8787", origin=RunOrigin.LOCAL_AR_BRIDGE, timeout_seconds=1.5,
+            )
         fleet_dir = SynthV1FleetDirectory(
             local_endpoint=local_ep,
             cloud_endpoint=cloud_ep,

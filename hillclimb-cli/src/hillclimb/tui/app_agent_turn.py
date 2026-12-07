@@ -90,16 +90,14 @@ async def handle_pi_agent_turn(
         ctx.pi_busy_detail = dict(pi_ui.busy_detail)
         ctx.pi_stream_chars = pi_ui.stream_chars
 
-    def _on_tool_call(t_name: str, t_args: dict[str, Any], ok: bool, brief: str) -> None:
-        arg_preview = ", ".join(f"{k}={v!r}" for k, v in list(t_args.items())[:3])
-        mark = ("✓" if brief == "ok" else f"ℹ {brief}") if ok else f"✗ {brief}"
+    def _on_tool_call(t_name: str, _args: dict[str, Any], _ok: bool, rendered: str) -> None:
         mutated_server = t_name in {"control_run", "steer_run", "set_budget_cap"}
         mutated_boxes = t_name in {"create_temper_box", "manage_temper_box"}
 
         def _apply_on_main() -> None:
             pi_ui.apply_tool_finished()
             _sync_pi_ui_locals()
-            ctx.append("MCP", f"▸ {t_name}({arg_preview}) {mark}")
+            ctx.append("MCP", rendered)
             if mutated_server:
                 ctx.snapshot_dirty.set()
             if mutated_boxes:

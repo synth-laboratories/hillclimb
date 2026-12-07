@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="{{POLICY}}">
+  <title>Stream panel</title>
+  <style>{{STYLE}}</style>
+</head>
+<body>
+  <header class="masthead">
+    <div><span class="brand">HILLCLIMB</span><h1 id="title">Stream panel</h1></div>
+    <output id="status" aria-live="polite"></output>
+  </header>
+  <main>
+    <section class="source-status" id="sources-card" aria-labelledby="sources-title" hidden>
+      <h2 id="sources-title">Sources</h2>
+      <ul id="sources"></ul>
+    </section>
+    <div class="panel-views" id="panel-views">
+      <section class="card" id="rows-card" data-view="timeline" aria-labelledby="rows-title">
+        <header><div><h2 id="rows-title">Rows</h2><p id="row-summary"></p></div></header>
+        <div class="scroll" id="rows"></div>
+      </section>
+      <section class="card" id="details-card" data-view="evidence" aria-labelledby="detail-title">
+        <header>
+          <div>
+            <h2 id="detail-title">Evidence</h2>
+            <p id="detail-selection" role="status"></p>
+            <p id="detail-byline"></p>
+          </div>
+          <label id="evidence-control" hidden>
+            Row <select id="evidence-row" aria-label="Evidence row"></select>
+          </label>
+        </header>
+        <div id="details"></div>
+      </section>
+      <section class="card" id="chart-card" data-view="measurements" aria-labelledby="chart-title">
+        <header>
+          <div><h2 id="chart-title">Measurements</h2><p id="chart-summary"></p></div>
+          <label id="metric-control">Score <select id="metric" aria-label="Score series"></select></label>
+        </header>
+        <div id="chart" role="group" aria-label="Measurement history"></div>
+      </section>
+    </div>
+    <section class="card" id="temper-card" aria-labelledby="temper-title">
+      <header><div><h2 id="temper-title">Temper</h2></div></header>
+      <div class="scroll" id="temper"></div>
+    </section>
+  </main>
+  <script id="initial-state" type="application/json">{{PAYLOAD}}</script>
+  <script>{{SCRIPT}}</script>
+</body>
+</html>

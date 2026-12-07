@@ -24,7 +24,6 @@ from rich.text import Text
 
 from ..client import Client, Command, HillclimbError, Json, Run
 from ..logs import TERMINAL_STATUSES, ExitCode, exit_code_for_status, open_run_client, stream_logs
-from ..visuals import write_visuals
 
 TERMINAL = TERMINAL_STATUSES
 VISUAL_INTERVAL = 1.0
@@ -204,6 +203,8 @@ def _follow(run: Run, *, after_seq: int, output: Optional[Path] = None, interact
             terminal = str(status["status"]) in TERMINAL or "daemon_error" in status
             drained = terminal and cursor >= int(status["event_seq"])
             if output is not None and (now - visual_at >= VISUAL_INTERVAL or drained):
+                from ..visuals import write_visuals
+
                 write_visuals(
                     output, client.visuals(), algorithm=str(status["algorithm_id"])
                 )

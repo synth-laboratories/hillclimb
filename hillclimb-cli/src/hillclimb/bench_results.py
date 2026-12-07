@@ -61,17 +61,20 @@ def add_results_arguments(parser: argparse.ArgumentParser) -> None:
     """Register options for `hillclimb bench results`."""
     parser.add_argument("--home", type=Path, default=None, help="Hillclimb storage home (default: .hillclimb)")
     parser.add_argument("--limit", type=int, default=25, help="Maximum number of runs to display")
+    parser.add_argument("--usage", action="store_true", help="Show quotas and largest entries under the storage home")
+    parser.add_argument("--sort", choices=("recent", "size"), default="recent", help="Sort the run list")
     parser.add_argument("--all", action="store_true", help="Include legacy pre-runs/ scratch folders")
     parser.add_argument("--inspect", type=str, default=None, help="Inspect SQLite ledgers, CAS blobs, and receipts")
     parser.add_argument("--limit-runs-mb", type=int, default=None, help="Update max_runs_disk_mb ceiling")
     parser.add_argument("--limit-total-mb", type=int, default=None, help="Update max_total_disk_mb ceiling")
     parser.add_argument("--prune", action="store_true", help="Prune inactive runs (dry-run unless --yes)")
-    parser.add_argument("--keep-last", type=int, default=None)
-    parser.add_argument("--older-than-hours", type=float, default=None)
-    parser.add_argument("--below-mb", type=int, default=None)
-    parser.add_argument("--include-legacy", action="store_true")
+    parser.add_argument("--keep-last", type=int, default=None, help="Protect the newest N inactive runs per included bucket")
+    parser.add_argument("--older-than-hours", type=float, default=None, help="Only prune runs at least this old")
+    parser.add_argument("--below-mb", type=int, default=None, help="Remove the oldest eligible runs until the selected buckets fit")
+    parser.add_argument("--include-legacy", action="store_true", help="Apply the same prune filters to recognized legacy runs")
     parser.add_argument("--yes", action="store_true")
     parser.add_argument("--rm", nargs="+", default=None, help="Delete specific run directories by name or prefix")
+    parser.add_argument("--dry-run", action="store_true", help="Preview a named removal with --rm")
     parser.add_argument("--force", action="store_true")
 
 
@@ -79,6 +82,13 @@ def execute_results(args: argparse.Namespace, repo_root: Path, *, json_mode: boo
     """Execute `hillclimb bench results` (supersedes root `./runs`)."""
     rs = _load_run_storage(repo_root)
     home = args.home if args.home is not None else rs.default_hillclimb_home(repo_root)
+    updating_limits = args.limit_runs_mb is not None or args.limit_total_mb is not None
+    if sum(map(bool, (updating_limits, args.prune, args.rm, args.inspect, args.usage))) > 1:
+        raise PreflightError("Choose one storage operation at a time")
+    if args.yes and args.dry_run:
+        raise PreflightError("--yes and --dry-run cannot be combined")
+    if args.dry_run and not (args.prune or args.rm):
+        raise PreflightError("--dry-run requires --prune or --rm")
 
     if args.limit_runs_mb is not None or args.limit_total_mb is not None:
         cfg = rs.update_storage_limits(home, max_runs_disk_mb=args.limit_runs_mb, max_total_disk_mb=args.limit_total_mb)
@@ -93,40 +103,89 @@ def execute_results(args: argparse.Namespace, repo_root: Path, *, json_mode: boo
 
     if args.prune:
         keep = 10 if (args.keep_last is None and args.older_than_hours is None and args.below_mb is None) else args.keep_last
-        removed, reclaimed = rs.prune_runs(
-            home,
-            keep_last=keep,
-            older_than_hours=args.older_than_hours,
-            below_mb=args.below_mb,
-            include_legacy=args.include_legacy,
-            dry_run=not args.yes,
-        )
+        try:
+            removed, reclaimed = rs.prune_runs(
+                home, keep_last=keep, older_than_hours=args.older_than_hours,
+                below_mb=args.below_mb, include_legacy=args.include_legacy, dry_run=not args.yes,
+            )
+        except (ValueError, OSError) as exc:
+            raise PreflightError(str(exc)) from exc
         out = {
             "dry_run": not args.yes,
             "reclaimed_bytes": reclaimed,
+            "size_basis": "allocated",
             "removed": [{"name": r.name, "bucket": r.bucket, "size_bytes": r.size_bytes, "status": r.status} for r in removed],
         }
-        print(json.dumps({"schema_version": "hillclimb.cli.bench.v1", **out}, sort_keys=True) if json_mode else f"{'Pruned' if args.yes else 'Dry-run'}: {len(removed)} run(s) ({rs.format_bytes(reclaimed)})")
+        if json_mode:
+            print(json.dumps({"schema_version": "hillclimb.cli.bench.v1", **out}, sort_keys=True))
+        else:
+            print(f"{'Pruned' if args.yes else 'Would prune'} {len(removed)} run(s) ({rs.format_bytes(reclaimed)} estimated)")
+            for rec in removed:
+                print(f"  {rs.format_bytes(rec.size_bytes):>16}  {rec.bucket}/{rec.name}  {rec.status}")
         return int(ExitCode.COMPLETED)
 
     if args.rm:
         _, _, items = rs.scan_storage(home, include_legacy=True)
-        removed_names: list[str] = []
-        reclaimed = 0
+        selected = {}
         for pat in args.rm:
             matches = [r for r in items if r.name == pat or r.name.startswith(pat)]
-            if not matches or (len(matches) > 1 and all(r.name != pat for r in matches)):
+            exact = [r for r in matches if r.name == pat]
+            matches = exact or matches
+            if len(matches) != 1:
                 raise PreflightError(f"Run match failed for {pat!r} ({len(matches)} matches)")
-            rec = next((r for r in matches if r.name == pat), matches[0])
+            rec = matches[0]
             if rec.active and not args.force:
                 raise PreflightError(f"Refusing to delete active run {rec.name!r} (pass --force)")
-            shutil.rmtree(rec.path)
-            removed_names.append(rec.name)
-            reclaimed += rec.size_bytes
-        print(json.dumps({"schema_version": "hillclimb.cli.bench.v1", "removed": removed_names, "reclaimed_bytes": reclaimed}, sort_keys=True) if json_mode else f"Reclaimed {rs.format_bytes(reclaimed)} across {len(removed_names)} run(s).")
+            selected[rec.path] = rec
+        if not args.dry_run:
+            try:
+                rs.remove_runs(selected.values(), force=args.force)
+            except (ValueError, OSError) as exc:
+                raise PreflightError(str(exc)) from exc
+        names = [rec.name for rec in selected.values()]
+        reclaimed = sum(rec.size_bytes for rec in selected.values())
+        out = {"dry_run": args.dry_run, "removed": names, "reclaimed_bytes": reclaimed, "size_basis": "allocated"}
+        if json_mode:
+            print(json.dumps({"schema_version": "hillclimb.cli.bench.v1", **out}, sort_keys=True))
+        else:
+            print(f"{'Would remove' if args.dry_run else 'Removed'} {len(names)} run(s) ({rs.format_bytes(reclaimed)} estimated)")
+            for rec in selected.values():
+                print(f"  {rs.format_bytes(rec.size_bytes):>16}  {rec.bucket}/{rec.name}")
         return int(ExitCode.COMPLETED)
 
-    cfg, usage, items = rs.scan_storage(home, include_legacy=True)
+    if args.limit <= 0:
+        raise PreflightError("--limit must be positive")
+    breakdown = [] if args.usage else None
+    cfg, usage, items = rs.scan_storage(home, include_legacy=True, breakdown=breakdown)
+    quotas = {"managed": cfg.max_runs_disk_mb * 1024**2, "total": cfg.max_total_disk_mb * 1024**2}
+    if breakdown is not None:
+        largest = sorted(breakdown, key=lambda row: (-row["size_bytes"], row["name"]))[:args.limit]
+        quota_usage = {"managed": usage["managed_run_bytes"], "total": usage["total_home_bytes"]}
+        percentages = {key: quota_usage[key] * 100 / limit for key, limit in quotas.items() if limit > 0}
+        volume_available = shutil.disk_usage(cfg.home).free
+        out = {
+            "home": str(cfg.home), "usage": usage, "quota_bytes": quotas, "quota_percent": percentages,
+            "warn_at_percent": cfg.warn_at_percent, "largest_entries": largest,
+            "size_basis": "allocated", "volume_available_bytes": volume_available,
+        }
+        if json_mode:
+            print(json.dumps({"schema_version": "hillclimb.cli.bench.v1", **out}, sort_keys=True))
+        else:
+            print(f"Hillclimb storage ({cfg.home}, allocated file space)")
+            for label, key in (("Managed runs", "managed"), ("Total storage", "total")):
+                used = quota_usage[key]
+                percent = percentages.get(key)
+                fill = f" ({percent:.0f}%)" if percent is not None else ""
+                if used >= quotas[key]:
+                    fill += " — quota reached"
+                elif percent is not None and percent >= cfg.warn_at_percent:
+                    fill += " — near quota"
+                print(f"  {label:<14} {rs.format_bytes(used)} / {rs.format_bytes(quotas[key])}{fill}")
+            print(f"  Other data     {rs.format_bytes(usage['other_home_bytes'])}")
+            print(f"  Volume free    {rs.format_bytes(volume_available)}")
+            for entry in largest:
+                print(f"  {rs.format_bytes(entry['size_bytes']):>16}  {entry['bucket']:<6}  {entry['name']}")
+        return int(ExitCode.COMPLETED)
     if args.inspect:
         matches = [r for r in items if r.name == args.inspect or r.name.startswith(args.inspect) or args.inspect in r.name]
         if not matches:
@@ -140,9 +199,9 @@ def execute_results(args: argparse.Namespace, repo_root: Path, *, json_mode: boo
                 print(f"  Ledger {ledger['ledger']} (CAS blobs: {ledger['cas_blobs']}) trials={ledger['trials']} roles={ledger['roles']}")
         return int(ExitCode.COMPLETED)
 
-    if args.limit <= 0:
-        raise PreflightError("--limit must be positive")
     shown = [r for r in items if args.all or r.bucket == "runs"]
+    if args.sort == "size":
+        shown.sort(key=lambda r: r.size_bytes, reverse=True)
     sliced = shown[: args.limit]
     if json_mode:
         print(json.dumps({
@@ -157,6 +216,7 @@ def execute_results(args: argparse.Namespace, repo_root: Path, *, json_mode: boo
             },
             "usage": usage,
             "total_runs": len(shown),
+            "size_basis": "allocated",
             "runs": [
                 {
                     "name": r.name, "path": str(r.path), "bucket": r.bucket, "created_at": r.created_at,

@@ -685,7 +685,7 @@ class AgentSlotMcpServer:
                     "resources": {"subscribe": False, "listChanged": False},
                     "tools": {"listChanged": False},
                 },
-                "serverInfo": {"name": "hillclimb-agent-slot-mcp", "version": "0.2.0"},
+                "serverInfo": {"name": "hillclimb-agent-slot-mcp", "version": "0.2.1"},
             }
         if method == "ping":
             return {}

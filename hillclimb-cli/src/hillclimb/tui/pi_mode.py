@@ -498,7 +498,7 @@ def render_active_run_previews(
             one_line=compact,
             selected=is_selected,
             now_epoch_s=now_epoch_s,
-            fields=fields,
+            fields=fields if fields is not None else ("limits", "objective", "trial", "temper_boxes", "sandbox"),
         ))
     return lines
 

@@ -645,8 +645,8 @@ def identify_cloud_backend(
     if is_loopback_url(norm) and parsed.port is not None:
         if parsed.port == 8019:
             return "platform", "slot"
-        if parsed.port == 41730:
-            return "slot7", "slot"
+        if parsed.port in {41730, 41830}:
+            return f"slot{(parsed.port - 41030) // 100}", "slot"
         if 41109 <= parsed.port <= 41909 and (parsed.port - 41009) % 100 == 0:
             slot_num = (parsed.port - 41009) // 100
             return f"slot{slot_num}", "slot"
@@ -753,13 +753,27 @@ def resolve_cloud_backend(
             token, env_name,
         )
 
+    matched_slot: Optional[CloudBackendTarget] = None
     if "://" in raw:
         url = _validate_origin_url(raw, allow_http=True, label="custom cloud")
+        if is_loopback_url(url):
+            backends, _ = discover_cloud_backends(
+                environ=env, synth_dev_root=synth_dev_root, state_root=state_root,
+                slotctl_runner=runner,
+            )
+            origin = urlsplit(url)
+            matched_slot = next(
+                (item for item in backends if item.kind == "slot"
+                 and urlsplit(item.url).port == origin.port
+                 and urlsplit(item.url).scheme == origin.scheme),
+                None,
+            )
+    if "://" in raw and matched_slot is None:
         name, kind = identify_cloud_backend(url, environ=env)
+        if kind == "slot":
+            raise HillclimbError(f"Local slot backend {url!r} is absent from the slot registry")
         resolved_kind: CloudBackendKind = kind or "custom"
         resolved_name = name or "custom"
-        slot_state_root: Optional[Path] = None
-        slot_id_val: Optional[str] = None
         explicit_env = auth_token_env.strip() if auth_token_env and auth_token_env.strip() else None
         is_plaintext_remote = urlsplit(url).scheme == "http" and not is_loopback_url(url)
         if is_plaintext_remote:
@@ -771,28 +785,6 @@ def resolve_cloud_backend(
             token = env.get(explicit_env, "").strip() or None
             cred_src = f"env:{explicit_env}" if token else None
             resolved_env = explicit_env
-        elif resolved_kind == "slot" and name:
-            slot_id_val = name
-            configured_root = synth_dev_root or (
-                Path(env["SYNTH_DEV_ROOT"]).expanduser()
-                if env.get("SYNTH_DEV_ROOT", "").strip()
-                else _DEFAULT_SYNTH_DEV_ROOT
-            )
-            slot_configs = _load_slot_configs(synth_dev_root=configured_root)
-            slot_cfg = slot_configs.get(name)
-            slot_state_root = (
-                state_root
-                or (slot_cfg.state_root if slot_cfg is not None else None)
-                or _DEFAULT_STATE_ROOT
-            )
-            token, cred_src, resolved_env = _resolve_slot_token(
-                name,
-                auth_token_env=explicit_env,
-                state_root=slot_state_root,
-                environ=env,
-                slotctl_runner=runner,
-                allow_slotctl_mint=require_credentials,
-            )
         elif resolved_kind == "staging":
             token, cred_src, resolved_env = _resolve_staging_token(
                 url,
@@ -814,29 +806,26 @@ def resolve_cloud_backend(
                 kind=resolved_kind,
                 url=url,
                 auth_token_env=resolved_env,
-                slot_id=slot_id_val,
                 has_credentials=bool(token),
                 credential_source=cred_src,
             ),
             token,
             resolved_env,
-            slot_state_root=slot_state_root,
         )
 
-    slot_id = low.removeprefix("slot:") if low.startswith("slot:") else low
+    slot_id = matched_slot.name if matched_slot is not None else low.removeprefix("slot:")
     if not _SLOT_NAME_RE.match(slot_id):
         raise ValueError(
             f"Unknown Synth Cloud backend {raw!r}; expected 'prod', 'staging', a slot name "
             "(e.g. 'slot1', 'slot2', 'slot4', 'slot5', 'slot7', 'platform'), or an http(s):// URL"
         )
 
-    backends, discovery_error = discover_cloud_backends(
-        environ=env,
-        synth_dev_root=synth_dev_root,
-        state_root=state_root,
-        slotctl_runner=runner,
-    )
-    matched = next((item for item in backends if item.kind == "slot" and item.name == slot_id), None)
+    matched = matched_slot
+    if matched is None:
+        backends, discovery_error = discover_cloud_backends(
+            environ=env, synth_dev_root=synth_dev_root, state_root=state_root, slotctl_runner=runner,
+        )
+        matched = next((item for item in backends if item.kind == "slot" and item.name == slot_id), None)
     if matched is None:
         configured_root = synth_dev_root or (
             Path(env["SYNTH_DEV_ROOT"]).expanduser() if env.get("SYNTH_DEV_ROOT", "").strip() else _DEFAULT_SYNTH_DEV_ROOT
@@ -863,7 +852,9 @@ def resolve_cloud_backend(
         state_root=effective_state_root,
         environ=env,
         slotctl_runner=runner,
-        allow_slotctl_mint=True,
+        # A slot named explicitly may mint dev keys; a loopback URL that maps onto a
+        # slot only mints when the caller requires credentials (never implicitly).
+        allow_slotctl_mint=matched_slot is None or require_credentials,
     )
     return _build_resolution(
         replace(matched, auth_token_env=env_name, has_credentials=bool(token), credential_source=cred_src),

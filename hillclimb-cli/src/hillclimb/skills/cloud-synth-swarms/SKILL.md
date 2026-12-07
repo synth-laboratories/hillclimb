@@ -16,7 +16,7 @@ Use this skill when checking Synth Cloud connectivity, launching `swarms-v2` run
   - `unreachable`: Remote endpoint did not answer cleanly; inspect `cloud_detail` before retrying.
 - Remote non-loopback `--cloud-url` endpoints fail closed if no Bearer token resolves (`resolve_auth_token`).
 - Call `list_cloud_backends(probe=True)` to inspect `prod`, `staging`, and local Synth Dev slots (`slot1`..`slot7`, `platform`), and `set_cloud_backend(backend=...)` to switch the active Synth Cloud endpoint directly via MCP (no `--dev` restart required).
-- Call `list_cloud_launch_choices(cap_usd=..., workers=...)` to inspect executable `inference_profiles` (e.g. `luna-low`, `luna-openrouter-low`) and exclusions from `GET /v1/launch-choices`; pass `inference_profile=...` to `launch_run(target="cloud", ...)` whenever a non-default profile is needed.
+- Call `list_cloud_launch_choices(profile=..., cap_usd=..., workers=..., wall_time_seconds=...)` for the exact launch envelope. Read the organization wallet headroom, actor IDs, admitted inference and sandbox profiles, prices, caps, and exclusion reasons. Pass `role_assignments={actor_id: {inference_profile: profile_id}}` and the returned `launch_menu_revision` to both preflight and launch. Use `inference_profile` alone to select one profile for all declared actors. Only assign profiles returned by the backend. Wallet headroom is a Synth spend limit. Provider quota and workload-specific scorer admission need their own evidence.
 
 ## 2. Stage & Upload Local Files / Workspaces (`POST /v1/uploads`)
 
@@ -24,13 +24,18 @@ Use this skill when checking Synth Cloud connectivity, launching `swarms-v2` run
 - Use the two-step upload flow before preflight/launch:
   1. `stage_cloud_bundle(path=...)` — dry-run validate paths, symlinks, secret exclusions, Dockerfile presence, and Core limits (`16 MiB`/file, `64 MiB`/launch, `10,000` files).
   2. `upload_cloud_files(path=..., idempotency_key=...)` — runs the authoritative 3-step transfer (`POST /v1/uploads` -> direct presigned `PUT` with zero Synth credentials -> `POST /v1/uploads/{id}/finalize`), verifies returned SHA-256 digests, and saves a receipt returning `bundle_receipt_id` and `input_files`.
-- Use `list_cloud_files()` to inspect already-committed files on the active Cloud backend.
-- Note on hosted command-job scorers: uploading raw source files + a `Dockerfile` attaches them to `inputs/<name>` inside worker sandboxes, but hosted Modal `command_job` scoring (`scoring_preflight`) requires a published OCI image + verified execution package (see `docs/cloud_swarms_source_deployment_handoff.md`).
-- Note on scoped inference (IG5 / ReAct workloads): never upload provider API keys in file bundles. Prepared workloads bind a named Gateway inference resource (`gw_...` session minted service-only per rollout/episode with child budget holds), and private inference reachability + gateway-only egress is a separate placement check from token issuance (see `docs/cloud_swarms_execution_primitives.md`).
+- Upload and attach the exact inputs for this run. Include the baseline, evaluator source, build recipe, runtime command, rollout contract, public seed schedule, data, and every required image or base image. Pin file revisions and image digests. A backend-local image, previous run's scorer, or organization image listing does not grant this run access to those bytes.
+- If a required image cannot be uploaded and attached as an immutable run input, report the missing input or upload capability during preflight. Use the source and image uploads to bootstrap the setup worker. The worker builds the final scorer during this run.
+- Keep provider keys out of attachments, images, and worker prompts. Use a configured gateway route for rollout inference. Actor reasoning profiles and rollout inference grants are separate. The rollout runtime needs a scoped gateway binding, a budget, and network access to the gateway.
 
 ## 3. Preflight & Launch `swarms-v2` with `Idempotency-Key` & `spend_micros` Caps
 
 - Always dry-run first with `launch_run(target="cloud", profile="swarms-v2", preflight=True, bundle_receipt_id=..., message=..., cap_usd=..., objective_metric=...)` to verify zero-cost admission (`POST /v1/runs/preflight`) before creating a run.
+- Every Swarms run starts with these two steps:
+  1. **Set up the baseline.** Resolve the unchanged baseline and its digest from this run's inputs. For a scored workload, assign environment setup to `container-0`. It reads the run manifest, builds the evaluator from those inputs, deploys it to a new run-owned pool, and checks readiness.
+  2. **Run the baseline.** Evaluate the unchanged baseline on the declared suite. Require a valid measurement and verified receipt before accepting `environment` or assigning candidate work. Keep the same evaluator and suite for subsequent comparisons. If baseline setup or evaluation fails, retain the typed blocker and conclude the attempt without proposing candidates.
+- Give the planner both baseline steps and the input references, evaluation contract, and limits. Let the swarm inspect its grants with `read_run_resources` and `read_limits`, select an eligible placement, and work out the build, readiness checks, and recovery from the attached recipe and actual tool results.
+- If the run-owned build or deployment path refuses, retain the exact operation and refusal. For example, `execution_artifact_unverified` from Modal `command_job` means the current path requires a verified package before it processes source. That is an in-run build/publish capability gap. Keep the verification gate, and do not substitute external manual deployment or report a score from a failed setup.
 - Launch via TUI `/launch cloud [--workers N] [--cap USD] <message>` or MCP `launch_run(target="cloud", profile="swarms-v2", message=..., bundle_receipt_id=..., workers=..., cap_usd=..., idempotency_key=...)`.
 - **Idempotency**: Every `POST /v1/runs` (and control/limit/message mutation) sends a UUID `Idempotency-Key` header.
   - Reusing the exact key + identical payload safely replays (`Idempotent-Replayed: true`).
@@ -39,7 +44,7 @@ Use this skill when checking Synth Cloud connectivity, launching `swarms-v2` run
   - Gateway `/v1/runs/{run_id}/limits` tracks `dimension: "spend_micros"` (`unit: "micro_usd"`, `scope: "run"`) with `requested_cap`, `effective_cap`, `used`, `reserved`, `unknown_reserved`, `remaining`, `overshoot`, and `state` (`ok | metered | reached | unavailable`).
   - Raise or tighten the cap live via `set_budget_cap(cap_usd=..., run_id=...)` or `POST /v1/runs/{run_id}/limits` with `expected_revision` matching `limits_revision` and a new `Idempotency-Key`.
 
-## 3. Read Actor & Sandbox States Accurately
+## 4. Read Actor & Sandbox States Accurately
 
 - **Actors (`WorkerLifecycleState`)**:
   - Active/non-terminal: `pending`, `active`, `running`, `paused`.
@@ -49,7 +54,7 @@ Use this skill when checking Synth Cloud connectivity, launching `swarms-v2` run
   - Terminal (`is_terminal = True`): `stopped`, `destroyed`, `terminated`, `failed`.
 - Inspect details via `inspect_run(run_id)` and `open_panel("workers")` / `open_panel("events")` / `open_panel("outputs")`. Non-scoring coding runs omit `Progress` / `Dev / Best` / `Held out` metrics (unmeasured fields stay `—`).
 
-## 4. Steer & Control Live Cloud Swarms
+## 5. Steer & Control Live Cloud Swarms
 
 - Send live guidance: `steer_run(message=..., run_id=...)` or `/steer <guidance>` (`POST /v1/runs/{run_id}/messages` with `Idempotency-Key`).
 - Lifecycle controls: `control_run(action="pause"|"resume"|"cancel", run_id=...)` or `/pause`, `/resume`, `/cancel` (empty-body POST with `Idempotency-Key`; inspect returned `operation_id` and `state`).

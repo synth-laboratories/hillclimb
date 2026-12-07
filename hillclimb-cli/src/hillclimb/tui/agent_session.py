@@ -641,11 +641,12 @@ class PiAgentSession:
     def _execute_tool(
         self, tool_name: str, raw_args: Any, on_tool_call: Optional[_ToolCallCallback], *,
         on_status: Optional[_StatusCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> str:
         parsed_args = parse_tool_arguments(raw_args)
         _emit_status(on_status, "tool_start", {"name": tool_name, "args": dict(parsed_args)})
         try:
-            result = self._bridge.call_tool(tool_name, parsed_args)
+            result = self._bridge.call_tool(tool_name, parsed_args, cancel_event=cancel_event)
             ok = True
             result_json = json.dumps(result, ensure_ascii=False, default=str)[:16000]
             brief = "ok"

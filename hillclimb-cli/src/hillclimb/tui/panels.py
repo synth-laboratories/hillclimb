@@ -885,8 +885,8 @@ async def _watch_panel(
         )
         if research_evidence is not None:
             lines = research_evidence
-        elif selected_trial and (trial := observation.research.get("trials", {}).get(selected_trial)):
-            lines = [Text("t next trial · e report · Esc overview · q close", "dim"), *trial_detail_lines(observation.research, trial)]
+        elif selected_trial and (trial := display_obs.research.get("trials", {}).get(selected_trial)):
+            lines = [Text("t next trial · e report · Esc overview · q close", "dim"), *trial_detail_lines(display_obs.research, trial)]
         elif showing_objectives:
             lines = render_objective_lines(display_obs, width, full=True)
         elif view == "evidence":

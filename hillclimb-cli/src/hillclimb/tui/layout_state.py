@@ -68,7 +68,8 @@ _TAB_NAMES: dict[TuiTab, str] = {
     TuiTab.BOXES: "boxes",
 }
 TOP_TAB_CHOICES = ("ledger", "active_runs")
-RIGHT_TAB_CHOICES = (*TAB_CHOICES, "runs", *TOP_TAB_CHOICES)
+RIGHT_SPECIAL_TABS = (*TOP_TAB_CHOICES, "fleet", "stream_panel")
+RIGHT_TAB_CHOICES = (*TAB_CHOICES, "runs", *RIGHT_SPECIAL_TABS)
 RIGHT_BOTTOM_TAB_CHOICES = (*TAB_CHOICES, *TOP_TAB_CHOICES)
 _TAB_LABELS: dict[TuiTab, str] = {
     TuiTab.OVERVIEW: "Overview",
@@ -81,6 +82,8 @@ _TAB_LABELS: dict[TuiTab, str] = {
 _SPECIAL_TAB_LABELS: dict[str, str] = {
     "ledger": "Progress Ledger",
     "active_runs": "Active Runs",
+    "fleet": "Temper Fleet",
+    "stream_panel": "Stream Panel",
 }
 
 
@@ -451,8 +454,10 @@ def apply_layout_spec(
         layout.preset = f"{preset}+custom" if preset is not None else None
 
     if right_tab is not None:
-        if right_tab in TOP_TAB_CHOICES:
+        if right_tab in RIGHT_SPECIAL_TABS:
             layout.right_special_tab = right_tab
+            if right_tab in {"fleet", "stream_panel"}:
+                layout.right_full_width_requested = True
         else:
             layout.right_special_tab = None
             set_right_tab(right_tab)

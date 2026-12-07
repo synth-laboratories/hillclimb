@@ -6,6 +6,8 @@ import asyncio
 from contextlib import suppress
 import dataclasses
 import logging
+import sqlite3
+import time
 from typing import Optional
 
 import httpx
@@ -22,14 +24,17 @@ from ..tui_model import (
 )
 from ..tui_sources import (
     LocalUdsRunSource,
+    MultiSourceFleetManager,
     observe_run_source,
     source_run_reference,
 )
-from ..tui_synth_v1 import SynthV1RunSource
+from ..tui_synth_v1 import SynthV1FleetDirectory, SynthV1RunSource
 from .app_commands import run_and_drain_queue
 from .app_context import TuiSessionContext
 from .app_controller import apply_sse_stream_frame
+from .app_fleet import fleet_panel_visible
 from .app_status import ComposerMessage
+from .fleet_panel import select_fleet_panel
 from .observation_feed import SSE_STREAM_TIMEOUT, event_reader_options
 from .stream_protocol import SseFrame, SseFrameParser, SseProtocolError
 from .stream_runtime import merge_local_temper_boxes, should_continue_sse_stream
@@ -40,6 +45,7 @@ __all__ = [
     "events_loop",
     "is_active_preview",
     "observe_preview",
+    "refresh_fleet_panel",
     "refresh_previews",
 ]
 
@@ -372,7 +378,9 @@ async def events_loop(ctx: TuiSessionContext) -> None:
         raise
 
 
-def observe_preview(ctx: TuiSessionContext, summary: RunSummary) -> Optional[RunObservation]:
+def observe_preview(
+    ctx: TuiSessionContext, summary: RunSummary, *, include_local_boxes: bool = True,
+) -> Optional[RunObservation]:
     try:
         source = ctx.controller.fleet_directory.open_source(summary)
         try:
@@ -381,9 +389,10 @@ def observe_preview(ctx: TuiSessionContext, summary: RunSummary) -> Optional[Run
             source.close()
     except (HillclimbError, OSError, ValueError):
         return None
-    local_snaps = ctx.read_local_boxes_for_run(obs_preview.summary.run_id)
-    if local_snaps:
-        return merge_local_temper_boxes(obs_preview, local_snaps)
+    if include_local_boxes:
+        local_snaps = ctx.read_local_boxes_for_run(obs_preview.summary.run_id)
+        if local_snaps:
+            return merge_local_temper_boxes(obs_preview, local_snaps)
     return obs_preview
 
 
@@ -392,24 +401,67 @@ def is_active_preview(summary: RunSummary) -> bool:
 
 
 def active_runs_visible(ctx: TuiSessionContext, cols: int | None = None) -> bool:
-    if ctx.pi_layout.top_shown and ctx.pi_layout.top_tab == "active_runs":
-        return True
     width_cols = (
         cols if cols is not None else (ctx.app.output.get_size().columns if ctx.app is not None else 120)
     )
-    if not (
-        ctx.pi_layout.right_effective(width_cols) or ctx.pi_layout.right_full_width(width_cols)
-    ):
+    full_width_side = ctx.pi_layout.right_full_width(width_cols)
+    if not full_width_side and ctx.pi_layout.top_shown and ctx.pi_layout.top_tab == "active_runs":
+        return True
+    if not (ctx.pi_layout.right_effective(width_cols) or full_width_side):
         return False
     return ctx.pi_layout.right_special_tab == "active_runs" or (
         ctx.pi_layout.right_bottom_shown and ctx.pi_layout.right_bottom_tab == "active_runs"
     )
 
 
+async def refresh_fleet_panel(ctx: TuiSessionContext) -> None:
+    """Reload the Temper Fleet definition, fleet rows, and due run observations."""
+    try:
+        definitions = await asyncio.to_thread(ctx.mcp_bridge.read_fleet_temper_boxes)
+    except (HillclimbError, OSError, sqlite3.Error, ValueError):
+        ctx.fleet_panel_definition_unavailable = True
+    else:
+        ctx.fleet_panel_definition_unavailable = False
+        ctx.fleet_panel_definition = select_fleet_panel(definitions)
+    definition = ctx.fleet_panel_definition
+    ctx.request_repaint()
+    if ctx.fleet_panel_definition_unavailable or definition is None or definition.phase == "paused":
+        return
+    directory = ctx.controller.fleet_directory
+    history_options = (
+        {"include_history": True}
+        if isinstance(directory, (MultiSourceFleetManager, SynthV1FleetDirectory))
+        else {}
+    )
+    cache = ctx.fleet_panel_cache
+    try:
+        fleet = await asyncio.to_thread(directory.list_fleet, live_only=False, **history_options)
+    except (HillclimbError, OSError, ValueError):
+        cache.mark_sources_unavailable()
+    else:
+        cache.update_fleet(fleet)
+    ctx.fleet_panel_revision += 1
+    ctx.request_repaint()
+    if not fleet_panel_visible(ctx) or ctx.preview_wake.is_set():
+        return
+    batch = cache.due(definition.params["selection"])
+    if batch:
+        observations = await asyncio.gather(*(
+            asyncio.to_thread(observe_preview, ctx, run, include_local_boxes=False) for run in batch
+        ))
+        checked_at = time.time()
+        for run, observed in zip(batch, observations, strict=True):
+            cache.update_observation(run.qualified_run_id, observed, now_epoch_s=checked_at)
+        ctx.fleet_panel_revision += 1
+        ctx.request_repaint()
+
+
 async def refresh_previews(ctx: TuiSessionContext) -> None:
     """Periodically refresh lightweight observations for the Pi active-runs preview pane."""
     while True:
         ctx.preview_wake.clear()
+        if fleet_panel_visible(ctx):
+            await refresh_fleet_panel(ctx)
         if active_runs_visible(ctx):
             try:
                 fleet = await asyncio.to_thread(
@@ -447,6 +499,7 @@ async def refresh_previews(ctx: TuiSessionContext) -> None:
                         ctx.preview_observations[key] = observation
                 ctx.preview_revision += 1
                 ctx.request_repaint()
+        if active_runs_visible(ctx) or fleet_panel_visible(ctx):
             with suppress(asyncio.TimeoutError):
                 async with asyncio.timeout(6.0):
                     await ctx.preview_wake.wait()

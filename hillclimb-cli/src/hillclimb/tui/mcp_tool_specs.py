@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..harbor_context import harbor_context_tool_schema
+from ..panel_streams.operator import STREAM_PANEL_MUTATIONS
 from ..temper_boxes import list_temper_box_templates
 from ..tui_model import MAX_RESEARCH_LOG_NODES
 from .mcp_tools_extended import MAX_OUTPUT_PAGE_CHARS
@@ -37,12 +38,13 @@ PANEL_CHOICES = (
     "runs",
     "active_runs",
     "ledger",
+    "fleet",
     "expand",
     "collapse",
 )
 CAPTURE_PANELS = ("all", "ledger", "right", "chat", "boxes")
 TEMPLATE_NAMES = [t["name"] for t in list_temper_box_templates()]
-MUTATING_TOOLS = FILE_WRITE_TOOLS | {
+MUTATING_TOOLS = FILE_WRITE_TOOLS | STREAM_PANEL_MUTATIONS | {
     "launch_run",
     "control_run",
     "steer_run",
@@ -55,6 +57,7 @@ MUTATING_TOOLS = FILE_WRITE_TOOLS | {
     "upload_cloud_files",
     "set_cloud_backend",
     "exit_tui",
+    "reload_temper_panel",
 }
 
 
@@ -153,11 +156,25 @@ def build_tool_specs() -> tuple[dict[str, Any], ...]:
                 "type": "string",
                 "description": "Explicit Cloud inference profile ID from list_cloud_launch_choices (e.g. 'luna-openrouter-low', 'luna-low'); binds launch_menu_revision and role_assignments.",
             },
+            "launch_menu_revision": {"type": "string", "description": "Revision returned by list_cloud_launch_choices for these exact launch limits."},
+            "role_assignments": {
+                "type": "object", "minProperties": 1,
+                "description": "Cloud resource choices keyed by actor ID. Use with launch_menu_revision.",
+                "additionalProperties": {
+                    "type": "object", "additionalProperties": False, "minProperties": 1,
+                    "properties": {
+                        "inference_profile": {"type": "string"},
+                        "sandbox_profile": {"type": "string"},
+                        "sandbox_option": {"type": "string"},
+                        "planner_decides": {"type": "array", "items": {"enum": ["inference", "sandbox"]}},
+                    },
+                },
+            },
             "workspace": {"type": "string"},
             "suite": {"type": "string"}, "config": {"type": "string"}, "preset": {"type": "string"},
             "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh"]},
             "sandbox_backend": {"type": "string", "enum": ["local", "docker", "modal", "boat"]},
-            "preflight": {"type": "boolean", "description": "Return the Cloud admission report without creating a run."},
+            "preflight": {"type": "boolean", "description": "Return the admission report without creating a local v2 or Cloud run."},
             "research_task": {"type": "string", "description": "Published Cloud task ID for a profile that requires one."},
             "objective_metric": {
                 "type": "object", "description": "Cloud objective measured from authoritative rollout scores.",
@@ -182,6 +199,15 @@ def build_tool_specs() -> tuple[dict[str, Any], ...]:
                 "type": "string",
                 "description": "Receipt ID returned by `upload_cloud_files` (attaches all finalized input_files automatically).",
             },
+            "all_files": {"type": "boolean", "description": "Include all committed files in this Cloud run's upload inventory."},
+            "baseline_file_id": {"type": "string", "description": "An attached file to score as the unchanged baseline."},
+            "input_images": {
+                "type": "array",
+                "maxItems": 32,
+                "uniqueItems": True,
+                "items": {"type": "string", "pattern": "^img_[a-z0-9]{20,48}$"},
+                "description": "Attach image IDs from the Cloud backend's image inventory.",
+            },
             "harbor_context": harbor_context_tool_schema(),
             "idempotency_key": {
                 "type": "string",
@@ -198,6 +224,7 @@ def build_tool_specs() -> tuple[dict[str, Any], ...]:
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit relative file list within `path`."},
                 "exclude": {"type": "array", "items": {"type": "string"}, "description": "Optional additional glob patterns to exclude."},
                 "require_dockerfile": {"type": "boolean", "description": "Fail if a top-level Dockerfile is absent."},
+                "base_image_layout": {"type": "string", "description": "OCI layout path relative to the upload root."},
             },
             ("path",),
         ),
@@ -209,6 +236,7 @@ def build_tool_specs() -> tuple[dict[str, Any], ...]:
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit relative file list within `path`."},
                 "exclude": {"type": "array", "items": {"type": "string"}, "description": "Optional additional glob patterns to exclude."},
                 "require_dockerfile": {"type": "boolean", "description": "Fail if a top-level Dockerfile is absent."},
+                "base_image_layout": {"type": "string", "description": "OCI layout path relative to the upload root."},
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Optional stable bundle idempotency key for deterministic resume."},
             },
             ("path",),
@@ -222,14 +250,18 @@ def build_tool_specs() -> tuple[dict[str, Any], ...]:
             },
         ),
         ("control_run", "Pause dispatch, resume, or cancel a run. Returns the request status, confirmed run state when available, and separate execution, accounting, and cleanup flags.", {"action": {"type": "string", "enum": ["pause", "resume", "cancel"]}, "run_id": {"type": "string"}}, ("action",)),
-        ("steer_run", "Send a live steering directive to the active or specified run.", {"message": {"type": "string"}, "run_id": {"type": "string"}, "recipient": {"type": "string"}}, ("message",)),
+        ("steer_run", "Send a live steering directive to the active or specified run.", {
+            "message": {"type": "string"}, "run_id": {"type": "string"},
+            "recipient": {"type": "string", "description": "Local AR inbox scope: run, role:<role>, lane:<lane>, or an attempt ID."},
+        }, ("message",)),
         ("set_budget_cap", "Update a run's maximum USD spend cap live.", {"cap_usd": {"type": "number", "minimum": 0.1}, "run_id": {"type": "string"}}, ("cap_usd",)),
         ("list_outputs", "List output artifacts emitted by the active or specified run.", {"run_id": {"type": "string"}}),
         ("read_output", "Read a bounded character-offset slice of a run output artifact.", {
             "output_name": {"type": "string"}, "offset": {"type": "integer", "minimum": 0},
             "limit_chars": {"type": "integer", "minimum": 1, "maximum": MAX_OUTPUT_PAGE_CHARS}, "run_id": {"type": "string"},
         }, ("output_name",)),
-        ("read_research_board", "Read the latest local AR research board.", {"run_id": {"type": "string"}}),
+        ("read_research_board", "Read the latest local AR objectives, tasks, attempts, metrics, findings, and message counts.",
+         {"run_id": {"type": "string"}}),
         ("read_research_log", "Read structured parent->child experiment lineage, scores, deltas, hypotheses, and failure diagnostics.", {
             "run_id": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": MAX_RESEARCH_LOG_NODES}, "include_failures": {"type": "boolean"},
         }),
@@ -238,8 +270,8 @@ def build_tool_specs() -> tuple[dict[str, Any], ...]:
         ("read_skill", "Safely read SKILL.md or a bundled skill resource file (<= 32 KiB).", {"skill_id": {"type": "string"}, "path": {"type": "string"}}, ("skill_id",)),
         ("attach_skill", "Pin or unpin an operator skill in the active TUI session.", {"skill_id": {"type": "string"}, "action": {"type": "string", "enum": ["pin", "unpin"]}}, ("skill_id",)),
         ("list_temper_box_templates", "List curated Temper Box watcher and visual panel templates with schemas.", {"category": {"type": "string", "enum": ["all", "watcher", "panel"]}}),
-        ("list_temper_boxes", "List Temper Boxes with owner, revision, phase, fire count, and last output.", {"run_id": {"type": "string"}, "scope": {"type": "string", "enum": ["active_run", "all"]}}),
-        ("create_temper_box", "Create a live Temper Box watcher or visual card owned by pi_agent:pi.", {
+        ("list_temper_boxes", "List Temper Boxes with owner, revision, phase, fire count, and last output.", {"run_id": {"type": "string"}, "scope": {"type": "string", "enum": ["active_run", "all", "fleet"]}}),
+        ("create_temper_box", "Create a live Temper Box watcher, visual card, or fleet_rows panel owned by pi_agent:pi. Specify no run_id for fleet_rows.", {
             "template": {"type": "string", "enum": TEMPLATE_NAMES}, "run_id": {"type": "string"}, **box_mut_props,
         }, ("template",)),
         ("manage_temper_box", "Edit, pause, resume, reset, or delete a Temper Box with monotonic CAS expected_revision.", {
@@ -288,10 +320,12 @@ def build_cloud_backend_tool_specs() -> tuple[dict[str, Any], ...]:
         ),
         (
             "list_cloud_launch_choices",
-            "Inspect executable Cloud inference profiles, sandbox profiles, declared roles, menu_revision, and exclusions from GET /v1/launch-choices on the active Synth Cloud backend.",
+            "Inspect executable Cloud inference profiles, sandbox profiles, actor roles, menu revision, exclusion reasons, and organization wallet headroom on the active backend.",
             {
                 "cap_usd": {"type": "number", "minimum": 0.1, "description": "Optional budget cap in USD for affordability filtering (default 5.0)."},
                 "workers": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Optional parallel worker count."},
+                "profile": {"type": "string"},
+                "wall_time_seconds": {"type": "integer", "minimum": 1},
             },
         ),
     )

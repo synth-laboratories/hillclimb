@@ -65,7 +65,10 @@ def tool_control_or_steer(bridge: Any, name: str, args: Mapping[str, Any]) -> di
             str(args.get("action") or "").strip().lower()
         )
         if name == "control_run"
-        else SteerRunCmd(message=str(args.get("message") or "").strip(), recipient=str(args.get("recipient") or "run").strip())
+        else SteerRunCmd(
+            message=str(args.get("message") or "").strip(),
+            recipient=str(args.get("recipient") or "run").strip(),
+        )
     )
     if name == "control_run" and cmd is None:
         raise ValueError(f"unsupported control action: {args.get('action')!r}")

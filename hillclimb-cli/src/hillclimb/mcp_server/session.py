@@ -15,6 +15,7 @@ import httpx
 
 from ..client import Client, Event, HillclimbError, Run, _event_frames
 from ..logs import TERMINAL_STATUSES, HttpClient, format_event_line
+from ..run_id_errors import MCP_EXPECTED_FORM, MCP_NEXT_ACTION, InvalidRunIdError
 from .wire_ids import decode_wire_run_id, now_rfc3339
 
 _MAX_BUFFER_EVENTS = 500
@@ -110,12 +111,20 @@ def _new_run_id() -> UUID:
 
 
 def _parse_uuid(value: object, *, field_name: str, require_v7: bool = False) -> UUID:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field_name} must be a UUID string")
-    try:
-        parsed = decode_wire_run_id(value) if field_name == "run_id" else UUID(value.strip())
-    except ValueError as error:
-        raise ValueError(f"{field_name} must be a valid UUID: {error}") from error
+    if field_name == "run_id":
+        try:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("empty or non-string run_id")
+            parsed = decode_wire_run_id(value)
+        except (ValueError, TypeError):
+            raise InvalidRunIdError(value, expected=MCP_EXPECTED_FORM, next_action=MCP_NEXT_ACTION) from None
+    else:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} must be a UUID string")
+        try:
+            parsed = UUID(value.strip())
+        except ValueError as error:
+            raise ValueError(f"{field_name} must be a valid UUID: {error}") from error
     if require_v7 and parsed.version != 7:
         raise ValueError(f"{field_name} must be a UUIDv7")
     return parsed

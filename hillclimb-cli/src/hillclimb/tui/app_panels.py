@@ -86,6 +86,7 @@ def open_panel_by_name(ctx: TuiSessionContext, panel: str) -> dict[str, Any]:
         "preview": TuiTab.OVERVIEW,
         "research": TuiTab.RESEARCH_LOG,
         "candidates": TuiTab.RESEARCH_LOG,
+        "research": TuiTab.RESEARCH_LOG,
         "events": TuiTab.EVENTS,
         "outputs": TuiTab.OUTPUTS,
         "boxes": TuiTab.BOXES,
@@ -94,6 +95,9 @@ def open_panel_by_name(ctx: TuiSessionContext, panel: str) -> dict[str, Any]:
     if panel == "runs":
         ctx.pi_layout.right_special_tab = None
         ctx.controller.show_runs = True
+        ctx.pi_layout.open_right()
+    elif panel == "fleet":
+        ctx.pi_layout.right_special_tab = panel
         ctx.pi_layout.open_right()
     elif panel in {"active_runs", "ledger"}:
         ctx.pi_layout.top_tab = panel
@@ -440,6 +444,7 @@ def close_panel(ctx: TuiSessionContext, args: Mapping[str, Any]) -> dict[str, An
         "outputs",
         "boxes",
         "runs",
+        "fleet",
     }:
         res = set_layout(ctx, panel_toggle_spec("hide_panel", {"region": "right"}))
         return {

@@ -875,6 +875,7 @@ class FleetSnapshot:
     cloud_auth_env: Optional[str] = None
     cloud_detail: Optional[str] = None
     source_health: tuple[SourceHealthSnapshot, ...] = ()
+    history_truncated: bool = False
 
     def health_for(self, source_name: str) -> Optional[SourceHealthSnapshot]:
         for entry in self.source_health:

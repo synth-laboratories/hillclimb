@@ -36,6 +36,7 @@ REX_PANEL_VIEWS: tuple[str, ...] = (
     "cards",
     "evidence",
     "boxes",
+    "stream",
     "lenses",
 )
 
