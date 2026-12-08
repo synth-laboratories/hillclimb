@@ -226,6 +226,7 @@ def from_legacy_optimization_request(req: OptimizationRequest) -> RunRequest:
     )
     return RunRequest(
         execution_mode=ExecutionMode.LOOPBACK if req.loopback else ExecutionMode.LIVE,
+        experimental=req.experimental,
         limits=Limits(
             cost_usd_max=_float_to_exact_money(req.max_cost_usd, field="limits.cost_usd_max"),
             wall_time_seconds_max=max(1, int(req.max_wall_seconds)),
@@ -371,6 +372,7 @@ def from_legacy_launch_request(body: Mapping[str, object]) -> RunRequest:
     continue_from = str(body["continue_from"]) if body.get("continue_from") else None
     return RunRequest(
         execution_mode=exec_mode,
+        experimental=body.get("experimental") is True,
         operation_id=str(body["operation_id"]) if body.get("operation_id") else None,
         labels=labels,
         constraints=Constraints(domicile=domicile, routing=routing) if (domicile or routing) else None,

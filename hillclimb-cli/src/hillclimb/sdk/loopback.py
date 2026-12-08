@@ -26,6 +26,7 @@ from ._common import (
     _policy_digest,
     _sha256_hex,
 )
+from .eval_diagnostics import EvalDiagnosticsError, normalize_eval_diagnostics
 
 _CLOSEOUT_SENTINEL_ID = "__hc_internal_closeout__"
 
@@ -35,6 +36,17 @@ def optimized_step_marker(step: int, hint: str = "") -> str:
     """Shared loopback-proposer edit marker: ``[Optimized step N]`` (optionally ``[Optimized step N: hint]``)."""
     hint = hint.strip()
     return f"[Optimized step {step}: {hint}]" if hint else f"[Optimized step {step}]"
+
+def _scored_payload(item: Mapping[str, object]) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "task_id": item["task_id"],
+        "reward": item["raw_score"],
+        "feedback": item["feedback"],
+    }
+    if item.get("diagnostics") is not None:
+        payload["diagnostics"] = item["diagnostics"]
+    return payload
+
 
 class _LoopbackCallbackTarget:
     """Loopback FastAPI Containers-compatible target wrapping a Python evaluate callback."""
@@ -267,6 +279,12 @@ class _LoopbackCallbackTarget:
             raw = target.evaluate(target._policy_arg(prompts), row)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             score, feedback, extra_metrics, cost_micros, tokens = _normalize_eval_output(raw)
+            try:
+                diagnostics = normalize_eval_diagnostics(
+                    raw.get("diagnostics") if isinstance(raw, Mapping) else None
+                )
+            except EvalDiagnosticsError as error:
+                raise HTTPException(422, str(error)) from error
             if target.scoring.mode is not ScoringMode.VERIFIER:
                 response_text = (
                     str(raw.get("response") or raw.get("output") or feedback)
@@ -317,6 +335,7 @@ class _LoopbackCallbackTarget:
                     "reward": bounded_score,
                     "raw_score": float(score),
                     "feedback": feedback,
+                    "diagnostics": diagnostics.to_wire() if diagnostics is not None else None,
                     "cost_micros": max(0, cost_micros),
                     "tokens": max(0, tokens),
                 }
@@ -361,11 +380,7 @@ class _LoopbackCallbackTarget:
                     },
                     {
                         "event_type": "task.scored",
-                        "payload": {
-                            "task_id": item["task_id"],
-                            "reward": item["raw_score"],
-                            "feedback": item["feedback"],
-                        },
+                        "payload": _scored_payload(item),
                     },
                 ],
             }

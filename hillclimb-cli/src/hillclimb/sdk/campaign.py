@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 import hashlib
 import json
@@ -28,6 +28,7 @@ from ..config_toml import (
     materialize_problem_context,
 )
 from ..config_toml.compile import require_live_campaign
+from ..target_admission import require_container_target_capabilities
 from ..launcher import default_daemon, require_shipped_algorithm
 from ..request import (
     CallbackTarget,
@@ -83,6 +84,8 @@ class OptimizationResult:
     candidate_maps: dict[str, dict[str, str]] = field(default_factory=dict)
     plan: Optional[ResolvedRunPlan] = None
     receipt: Optional[RunReceipt] = None
+    # Harbor / Synth Containers image + evaluator digests (and pins) resolved at launch (SYN-6484).
+    target_identity: Optional[dict[str, object]] = None
 
 
 class Campaign:
@@ -105,6 +108,8 @@ class Campaign:
         self._managed_status: Optional[dict[str, object]] = None
         self._managed_receipt: Optional[RunReceipt] = None
         self._managed_events: list[dict[str, object]] = []
+        # Pid of the daemon this handle launched (None for attached or managed campaigns).
+        self.daemon_pid: Optional[int] = None
 
     @classmethod
     def attach(
@@ -194,6 +199,7 @@ class Campaign:
         tick_millis: int = 5,
         optimizer_config: Optional[OptimizerConfig] = None,
         forbidden_context_paths: Sequence[Path | str] = (),
+        experimental: bool = False,
     ) -> Campaign:
         uid = run_id if run_id is not None else _new_run_id()
         if uid.version != 7:
@@ -219,13 +225,21 @@ class Campaign:
             request = load_run_request(config, allow_legacy=True)
         elif isinstance(config, OptimizerConfig):
             request = from_legacy_optimizer_config(config)
+        if experimental and resolved_plan is not None and not resolved_plan.request.experimental:
+            # The opt-in is part of the request the plan was resolved from; re-plan with it.
+            request = resolved_plan.request
+            resolved_plan = None
         if request is not None:
             if request.execution_mode is not ExecutionMode.LIVE:
                 raise HillclimbError("Only live execution is supported for new SDK runs.")
+            if experimental and not request.experimental:
+                request = replace(request, experimental=True)
             resolved_plan = plan_run(request)
 
         if resolved_plan is not None:
-            require_shipped_algorithm(resolved_plan.algorithm)
+            require_shipped_algorithm(
+                resolved_plan.algorithm, experimental=resolved_plan.request.experimental
+            )
             if resolved_plan.execution_mode is not ExecutionMode.LIVE:
                 raise HillclimbError("Only live execution is supported for new SDK runs.")
             if (
@@ -247,6 +261,8 @@ class Campaign:
             payload = dict(config)
             require_live_campaign(payload)
             payload["run_id"] = str(uid)
+            if experimental:
+                payload["experimental"] = True
         else:
             raise HillclimbError("Campaign.start expects a RunRequest, ResolvedRunPlan, path, or mapping")
 
@@ -279,6 +295,7 @@ class Campaign:
         resolved_plan: Optional[ResolvedRunPlan] = None,
     ) -> Campaign:
         """Launch a daemon payload validated by the SDK or its gateway caller."""
+        require_container_target_capabilities(payload)
         run.directory.parent.mkdir(parents=True, exist_ok=True)
         resolved_daemon = daemon or default_daemon()
         with tempfile.NamedTemporaryFile(
@@ -286,7 +303,7 @@ class Campaign:
         ) as temp:
             json.dump(payload, temp, ensure_ascii=False)
             temp.flush()
-            launch(
+            launched = launch(
                 run,
                 daemon=resolved_daemon,
                 mode=mode,
@@ -294,7 +311,10 @@ class Campaign:
                 tick_millis=tick_millis,
                 env=cls._daemon_environment(payload),
             )
-        return cls(run, daemon=resolved_daemon, plan=resolved_plan)
+        campaign = cls(run, daemon=resolved_daemon, plan=resolved_plan)
+        pid = launched.get("pid") if isinstance(launched, Mapping) else None
+        campaign.daemon_pid = pid if type(pid) is int and pid > 0 else None
+        return campaign
 
     @staticmethod
     def _daemon_environment(payload: Mapping[str, object]) -> dict[str, str]:
@@ -641,6 +661,13 @@ def start(
     daemon: Optional[str] = None,
     directory: Optional[Path | str] = None,
     run_id: Optional[UUID] = None,
+    experimental: bool = False,
 ) -> Campaign:
-    """Launch a ``RunRequest`` asynchronously and return a managed ``Campaign`` handle."""
-    return Campaign.start(request, daemon=daemon, directory=directory, run_id=run_id)
+    """Launch a ``RunRequest`` asynchronously and return a managed ``Campaign`` handle.
+
+    ``experimental=True`` is the explicit opt-in a release build requires for an
+    experimental algorithm (AR-SINGLE / AR-SWARM in 0.3.0).
+    """
+    return Campaign.start(
+        request, daemon=daemon, directory=directory, run_id=run_id, experimental=experimental
+    )

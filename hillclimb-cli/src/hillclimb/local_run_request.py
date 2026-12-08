@@ -175,4 +175,6 @@ def build_local_run_request(args: Mapping[str, Any]) -> dict[str, Any]:
             **dict(payload.get("preferences") or {}),
             "guidance": [{"id": "g1", "text": message.strip()}],
         }
+    if args.get("experimental") is True:
+        payload["experimental"] = True
     return payload

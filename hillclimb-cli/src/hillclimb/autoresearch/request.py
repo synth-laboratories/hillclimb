@@ -16,6 +16,7 @@ from typing import Any, Mapping, Optional
 
 from ..removed_knobs import DEFAULT_PLATEAU_SECONDS, reject_plateau_rounds, reject_rounds
 from .pricing import DEFAULT_MODEL_POOL, validate_allowed_model
+from .role_roster import RoleModelRoster
 from .topologies import get_topology
 
 __all__ = [
@@ -90,6 +91,8 @@ def canonical_autoresearch_mode(name_or_topology: str) -> str:
 
 def is_autoresearch_config_mapping(raw: Mapping[str, Any]) -> bool:
     """Return True if a parsed TOML/JSON document represents an autoresearch request or optimizer.toml."""
+    if "algorithm_id" in raw and "search" in raw and "runtime" in raw:
+        return False
     if raw.get("schema") == OPTIMIZATION_REQUEST_SCHEMA:
         return True
     if str(raw.get("optimizer_type") or "").strip().lower() == "autoresearch":
@@ -120,6 +123,7 @@ class OptimizationRequest:
     workers: int = 3
     steps: int = 0  # internal loose wave bound; 0 = derive from wall time (never a user knob)
     models: tuple[str, ...] = DEFAULT_MODEL_POOL
+    role_models: RoleModelRoster | None = None
     effort: str = "medium"
     agent_timeout_sec: int = 300
     max_wall_seconds: float = 1200.0
@@ -136,11 +140,15 @@ class OptimizationRequest:
     loopback: bool = False
     output_dir: Optional[Path] = None
     source_path: Optional[Path] = None
+    # Explicit opt-in to experimental release modes; enforced at launch, not parse.
+    experimental: bool = False
 
     def validate(self) -> None:
-        from ..launcher import require_shipped_algorithm
+        from ..launcher import require_released_algorithm
 
-        require_shipped_algorithm(self.algorithm)
+        require_released_algorithm(self.algorithm)
+        if type(self.experimental) is not bool:
+            raise ValueError("experimental must be a boolean")
         if self.target_kind not in _VALID_TARGET_KINDS:
             raise ValueError(
                 f"Unsupported target_kind {self.target_kind!r}; expected one of {sorted(_VALID_TARGET_KINDS)}"
@@ -230,7 +238,13 @@ class OptimizationRequest:
                 "lease_scope": self.sandbox_lease_scope,
                 "batch_size": self.sandbox_batch_size,
             },
+            **(
+                {"autoresearch": {"role_models": self.role_models.to_dict()}}
+                if self.role_models is not None
+                else {}
+            ),
             "loopback": self.loopback,
+            **({"experimental": True} if self.experimental else {}),
             "output_dir": str(self.output_dir) if self.output_dir is not None else None,
             "source_path": str(self.source_path) if self.source_path is not None else None,
         }
@@ -254,22 +268,7 @@ class OptimizationRequest:
         stop_sec = raw.get("stop") if isinstance(raw.get("stop"), Mapping) else {}
         sandbox = raw.get("sandbox") if isinstance(raw.get("sandbox"), Mapping) else {}
 
-        algo_raw = str(
-            raw.get("algorithm")
-            or raw.get("algorithm_id")
-            or req_sec.get("algorithm")
-            or ar_sec.get("algorithm")
-            or ""
-        ).strip().lower()
-
-        raw_topology = str(
-            swarm.get("topology")
-            or ar_sec.get("topology")
-            or req_sec.get("topology")
-            or raw.get("topology")
-            or ("single" if algo_raw in _SINGLE_ALIASES else "parallel-relay")
-        ).strip().lower()
-        topology = get_topology(raw_topology).name
+        topology = _requested_topology(raw)
         is_single = topology == "single"
 
         topo_opts = swarm.get("options") if isinstance(swarm.get("options"), Mapping) else (
@@ -426,6 +425,11 @@ class OptimizationRequest:
             topology_options=MappingProxyType(dict(topo_opts)),
             workers=workers,
             models=pool,
+            role_models=(
+                RoleModelRoster.from_mapping(ar_sec["role_models"])
+                if "role_models" in ar_sec
+                else None
+            ),
             effort=effort,
             agent_timeout_sec=agent_timeout_sec,
             max_wall_seconds=max_wall_seconds,
@@ -446,9 +450,62 @@ class OptimizationRequest:
             loopback=loopback,
             output_dir=out_dir,
             source_path=source_path,
+            experimental=_requested_experimental(raw),
         )
         req.validate()
         return req
+
+
+def _section(raw: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    value = raw.get(name)
+    return value if isinstance(value, Mapping) else {}
+
+
+def _requested_topology(raw: Mapping[str, Any]) -> str:
+    req_sec, ar_sec, swarm = _section(raw, "request"), _section(raw, "autoresearch"), _section(raw, "swarm")
+    algo_raw = str(
+        raw.get("algorithm")
+        or raw.get("algorithm_id")
+        or req_sec.get("algorithm")
+        or ar_sec.get("algorithm")
+        or ""
+    ).strip().lower()
+    raw_topology = str(
+        swarm.get("topology")
+        or ar_sec.get("topology")
+        or req_sec.get("topology")
+        or raw.get("topology")
+        or ("single" if algo_raw in _SINGLE_ALIASES else _default_swarm_topology())
+    ).strip().lower()
+    return get_topology(raw_topology).name
+
+
+def _default_swarm_topology() -> str:
+    from ..launcher import pinned_temper_backend
+
+    # Release AR-SWARM runs only on the Temper machine, which drives agy-inspired.
+    return "agy-inspired" if pinned_temper_backend() is not None else "parallel-relay"
+
+
+def _requested_experimental(raw: Mapping[str, Any]) -> bool:
+    values = [
+        section.get("experimental")
+        for section in (raw, _section(raw, "request"), _section(raw, "autoresearch"))
+        if "experimental" in section
+    ]
+    if any(type(value) is not bool for value in values):
+        raise ValueError("experimental must be a boolean")
+    return any(values)
+
+
+def requested_autoresearch_admission(raw: Mapping[str, Any]) -> tuple[str, bool]:
+    """Return the canonical AR algorithm and the document's experimental opt-in.
+
+    Cheap: resolves only the topology, so launch surfaces can admit a request
+    before full parsing resolves workspaces or providers.
+    """
+    single = _requested_topology(raw) == "single"
+    return ("autoresearch" if single else "autoresearch-swarms"), _requested_experimental(raw)
 
 
 def load_optimization_request(path: Path | str) -> OptimizationRequest:

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from ..autoresearch.role_roster import RoleModelRoster, RoleRosterError
 from ..launcher import ALGORITHM_CHOICES, OptimizerType, canonical_algorithm, optimizer_type_for
 from ..removed_knobs import WALL_STOP_REASON, derived_step_bound, effective_wall_seconds
 from ._common import (
@@ -37,6 +38,7 @@ from .context import (
 from .objectives import ObjectivesConfig, _parse_objectives
 from .scoring import ScoringConfig, _parse_scoring
 from .write_mask import WriteMaskConfig, _parse_write_mask
+from ..target_identity import TargetPins
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +241,17 @@ class TargetConfig:
     timeout_seconds: int = 30
     suite: Optional[str] = None
     workspace: Optional[str] = None
+    # Image / evaluator digests a harbor or container target must resolve to (`[target.pins]`).
+    pins: Optional[TargetPins] = None
+
+    def __post_init__(self) -> None:
+        if self.pins is not None and self.kind not in _PINNABLE_TARGET_KINDS:
+            raise OptimizerConfigError(
+                f"target.pins requires target.kind 'harbor' or 'container', got {self.kind!r}"
+            )
+
+
+_PINNABLE_TARGET_KINDS = frozenset({"harbor", "container"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +268,7 @@ class AutoresearchSectionConfig:
     plateau_seconds: Optional[float] = None  # `plateau_seconds_max`; None = runtime default
     stop_on_root_verified: bool = True
     loopback: bool = False
+    role_models: RoleModelRoster | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +295,7 @@ def _parse_autoresearch_section(raw: Mapping[str, object]) -> AutoresearchSectio
                 "plateau_seconds_max",
                 "stop_on_root_verified",
                 "loopback",
+                "role_models",
             }
         ),
         "autoresearch",
@@ -288,7 +303,14 @@ def _parse_autoresearch_section(raw: Mapping[str, object]) -> AutoresearchSectio
     models: tuple[str, ...] = ()
     if "models" in raw:
         models = _require_str_tuple(raw["models"], "autoresearch.models")
+    try:
+        role_models = (
+            RoleModelRoster.from_mapping(raw["role_models"]) if "role_models" in raw else None
+        )
+    except RoleRosterError as error:
+        raise OptimizerConfigError(str(error)) from error
     return AutoresearchSectionConfig(
+        role_models=role_models,
         topology=_require_nonempty_str(raw["topology"], "autoresearch.topology") if "topology" in raw else None,
         workers=_require_int(raw["workers"], "autoresearch.workers", minimum=1, maximum=128) if "workers" in raw else None,
         models=models,
@@ -498,7 +520,9 @@ class OptimizerConfig:
         raw_target = _require_mapping(document.get("target", {}), "target")
         _reject_unknown_keys(
             raw_target,
-            frozenset({"kind", "base_url", "namespace", "harness", "provider", "timeout_seconds", "suite", "workspace"}),
+            frozenset(
+                {"kind", "base_url", "namespace", "harness", "provider", "timeout_seconds", "suite", "workspace", "pins"}
+            ),
             "target",
         )
         target = TargetConfig(
@@ -518,6 +542,12 @@ class OptimizerConfig:
             ),
             suite=_require_nonempty_str(raw_target["suite"], "target.suite") if "suite" in raw_target else None,
             workspace=_require_nonempty_str(raw_target["workspace"], "target.workspace") if "workspace" in raw_target else None,
+            # A malformed pin refuses with its typed TargetPinRefusal code (target_pin_invalid).
+            pins=(
+                TargetPins.from_mapping(_require_mapping(raw_target["pins"], "target.pins"))
+                if "pins" in raw_target
+                else None
+            ),
         )
 
         limits = _parse_limits(_require_mapping(document.get("limits", {}), "limits"))

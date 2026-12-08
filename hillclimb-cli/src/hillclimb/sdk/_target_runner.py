@@ -11,6 +11,7 @@ from typing import Any, Optional
 from uuid import UUID
 
 from ..client import Event, HillclimbError
+from ..config_toml.compile import derive_spend_ceilings
 from ..config_toml import (
     OptimizerConfig,
     build_role_profile,
@@ -105,11 +106,7 @@ def _run_direct_target(
     seed_policy_id = _policy_digest(seed_policy_content)
     cap_micros = max(1, int(round(opt_cfg.stop.cap_usd * 1_000_000)))
     queue = opt_cfg.limits.to_queue_limits()
-    rollout_slots = max(1, int(queue["slots"]))
-    rollout_ceiling_micros = max(1, min(25_000, cap_micros // max(4, rollout_slots * 2)))
-    effect_ceiling_micros = max(
-        rollout_ceiling_micros, min(100_000, max(1, cap_micros // 4))
-    )
+    rollout_ceiling_micros, effect_ceiling_micros = derive_spend_ceilings(cap_micros, queue)
     rollout_tokens_max = min(8192, queue["tokens_per_minute"] - queue["proposer_tokens_per_minute"])
     rollout_admission = {
         "ceiling_micros": rollout_ceiling_micros,
@@ -174,6 +171,7 @@ def _run_direct_target(
             role_profile=role_profile,
             rollout_admission=rollout_admission,
         )
+        target_identity = target.run_identity_receipt()
         campaign_config: dict[str, object] = {
             "algorithm_id": opt_cfg.algorithm,
             "run_id": str(run_id),
@@ -195,6 +193,8 @@ def _run_direct_target(
         }
         if opt_cfg.algorithm == "gepa" and not final_ids:
             campaign_config["final_evaluation"] = "external_sealed"
+        if target_identity is not None:
+            campaign_config["target_identity"] = target_identity
 
         campaign = Campaign.start(
             campaign_config,
@@ -343,4 +343,5 @@ def _run_direct_target(
         run_directory=run_dir,
         events=tuple(collected_events),
         candidate_maps={champion_id: dict(best_map)},
+        target_identity=target_identity,
     )

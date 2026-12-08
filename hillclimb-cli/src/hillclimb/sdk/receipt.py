@@ -21,6 +21,13 @@ __all__ = ["RUN_RECEIPT_SCHEMA_V2", "RunReceipt"]
 RUN_RECEIPT_SCHEMA_V2 = "synth.run.receipt.v2"
 
 
+def _plain(value: object) -> object:
+    """Deep-copy read-only mappings back to JSON-serializable dicts."""
+    if isinstance(value, Mapping):
+        return {str(key): _plain(item) for key, item in value.items()}
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class RunReceipt:
     """Settled optimization receipt with fail-closed ``MeasuredU64`` spend/tokens and plan provenance."""
@@ -57,6 +64,9 @@ class RunReceipt:
     champion_policy: Optional[Mapping[str, object]] = None
     # Run-local Index spend line from Core receipts (SYN-6222); None when the run had no Index grant.
     index_spend: Optional[Mapping[str, object]] = None
+    # Harbor / Synth Containers image + evaluator digests (and pins) resolved at launch (SYN-6484);
+    # None for targets without a container identity.
+    target_identity: Optional[Mapping[str, object]] = None
 
     def __post_init__(self) -> None:
         if self.optimizer_type is None:
@@ -81,6 +91,8 @@ class RunReceipt:
             object.__setattr__(self, "champion_policy", MappingProxyType(dict(self.champion_policy)))
         if self.index_spend is not None:
             object.__setattr__(self, "index_spend", MappingProxyType(dict(self.index_spend)))
+        if self.target_identity is not None:
+            object.__setattr__(self, "target_identity", MappingProxyType(dict(self.target_identity)))
         object.__setattr__(
             self,
             "objective_metrics",
@@ -170,6 +182,7 @@ class RunReceipt:
             skills_pinned=pinned,
             skills_read=tuple(skills_read),
             candidate_maps=result.candidate_maps,
+            target_identity=result.target_identity,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -211,9 +224,21 @@ class RunReceipt:
             "write_mask_refusals": self.write_mask_refusals,
             "run_directory": str(self.run_directory) if self.run_directory is not None else None,
             "plan_digest_sha256": self.plan.plan_digest_sha256 if self.plan else None,
+            # AR proposer/executor/verifier routes, so two receipts can say which one changed.
+            # Specialty (GEPA) proposers are not the AR roster, so those receipts carry None.
+            "model_routes": (
+                self.plan.model_routes_dict()
+                if self.plan is not None and self.plan.optimizer_type is OptimizerType.AUTORESEARCH
+                else None
+            ),
             "skills_pinned": list(self.skills_pinned),
             "skills_read": list(self.skills_read),
             **({"index_spend": dict(self.index_spend)} if self.index_spend is not None else {}),
+            **(
+                {"target_identity": _plain(self.target_identity)}
+                if self.target_identity is not None
+                else {}
+            ),
         }
 
     def spent_usd_usd_str_or_none(self) -> Optional[str]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import replace
 import hashlib
 import inspect
 import json
@@ -32,6 +33,8 @@ from .sandboxes import (
     resolve_sandbox_placement,
 )
 from .target_container import ContainerTargetAdapter
+from ..harbor_catalog import inspect_harbor_task, mint_harbor_trial_id, resolve_harbor_identity
+from ..target_identity import ImageResolver, ResolvedTargetIdentity, TargetPins
 from .target_types import (
     AutoresearchTarget,
     TargetEvalResult,
@@ -78,10 +81,19 @@ class HarborTargetAdapter:
         workers: int = 1,
         max_wall_seconds: float = 1200.0,
         slot_mcp_url: Optional[str] = None,
+        pins: Optional[TargetPins] = None,
+        image_resolver: Optional[ImageResolver] = None,
+        image_ref: Optional[str] = None,
+        trial_id_factory: Optional[Callable[[str], str]] = None,
     ) -> None:
         self.workspace = Path(workspace).expanduser().resolve()
         if not self.workspace.is_dir():
             raise FileNotFoundError(f"Harbor task workspace directory does not exist: {self.workspace}")
+        self.pins = pins
+        self._image_resolver = image_resolver
+        self._image_ref = image_ref
+        self._trial_id_factory = trial_id_factory or mint_harbor_trial_id
+        self._identity: Optional[ResolvedTargetIdentity] = None
         self.sandbox_provider = (sandbox_provider or "docker").strip().lower()
         self.loopback = bool(loopback)
         self._seed_policy = {str(k): str(v) for k, v in (seed_policy or {}).items()}
@@ -97,6 +109,36 @@ class HarborTargetAdapter:
         self._owned_sandbox: Optional[SandboxBackend] = None
         self._sandbox_lock = threading.Lock()
         self.name = f"harbor:{self.workspace.name}"
+        if pins is not None and not pins.is_empty:
+            self.resolved_identity()
+
+    def resolved_identity(self) -> ResolvedTargetIdentity:
+        """Resolve (once) the task's image and evaluator digests, refusing on a pin mismatch."""
+        if self._identity is None:
+            self._identity = resolve_harbor_identity(
+                inspect_harbor_task(self.workspace, require_layout=False),
+                image_resolver=self._image_resolver,
+                image_ref=self._image_ref,
+                pins=self.pins,
+            )
+        return self._identity
+
+    def run_identity_receipt(self) -> dict[str, object]:
+        """Run-level identity receipt (image/evaluator/task digests and pins) for summaries."""
+        return self.resolved_identity().to_receipt(self.pins)
+
+    def _join_trial(self, result: TargetEvalResult, trial_id: str) -> TargetEvalResult:
+        """Stamp the Harbor trial id and target identity onto a dispatched evaluation."""
+        if result.status is TargetEvalStatus.REJECTED:
+            return result
+        meta = dict(result.metadata)
+        reported = meta.get("harbor_trial_id")
+        canonical = reported if isinstance(reported, str) and reported.strip() else trial_id
+        if canonical != trial_id:
+            meta["hillclimb_trial_id"] = trial_id
+        meta["harbor_trial_id"] = canonical
+        meta["target_identity"] = self.resolved_identity().to_receipt(self.pins)
+        return replace(result, metadata=MappingProxyType(meta))
 
     def bind_run_id(
         self, run_id: str, *, record_docker_lease: Callable[[str, str, str | None], None] | None = None,
@@ -221,6 +263,7 @@ class HarborTargetAdapter:
         cand_sha: str,
         on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
         baseline_only: bool = False,
+        trial_id: Optional[str] = None,
     ) -> TargetEvalResult:
         verifier_sh = bundle_dir / "tests" / "test.sh"
         if not verifier_sh.is_file():
@@ -265,6 +308,8 @@ class HarborTargetAdapter:
         env.pop(SLOT_BRIEF_ENV_VAR, None)
         env["HARBOR_WORKSPACE"] = str(bundle_dir)
         env["VERIFIER_LOG_DIR"] = str(logs_verifier)
+        if trial_id is not None:
+            env["HARBOR_TRIAL_ID"] = trial_id
         t0 = time.monotonic()
         verifier_timeout = min(self.timeout_seconds, max(5, int(slot.timeout_sec)))
         _emit_ep("sealed_verification", elapsed=0.0)
@@ -372,6 +417,11 @@ class HarborTargetAdapter:
         )
 
     @property
+    def rescores_fixed_candidate(self) -> bool:
+        """A `baseline_only` evaluation re-scores the given candidate without running a worker."""
+        return self.supports_baseline_verifier
+
+    @property
     def supports_craftax_checkpoint(self) -> bool:
         return self.supports_baseline_verifier and self.workspace.name == "craftax-classic-rust-policy-v1"
 
@@ -417,6 +467,33 @@ class HarborTargetAdapter:
         drain_notice: Callable[[], int | None] | None = None,
         research: ResearchHooks | None = None,
     ) -> TargetEvalResult:
+        trial_id = self._trial_id_factory(self.resolved_identity().task_id)
+        result = self._evaluate_trial(
+            slot, candidate, trial_id=trial_id, work_dir=work_dir, step=step, on_progress=on_progress,
+            stop_event=stop_event, admit_dispatch=admit_dispatch, baseline_only=baseline_only,
+            remaining_wall=remaining_wall, verification_reserve_seconds=verification_reserve_seconds,
+            checkpoint_only=checkpoint_only, drain_notice=drain_notice, research=research,
+        )
+        return self._join_trial(result, trial_id)
+
+    def _evaluate_trial(
+        self,
+        slot: AgentSlot,
+        candidate: Mapping[str, str],
+        *,
+        trial_id: str,
+        work_dir: Path,
+        step: int,
+        on_progress: Optional[Callable[[dict[str, Any]], None]],
+        stop_event: Optional[threading.Event],
+        admit_dispatch: Optional[Callable[[], AbstractContextManager[bool]]],
+        baseline_only: bool,
+        remaining_wall: Optional[Callable[[], float]],
+        verification_reserve_seconds: Optional[int],
+        checkpoint_only: bool,
+        drain_notice: Callable[[], int | None] | None,
+        research: ResearchHooks | None,
+    ) -> TargetEvalResult:
         del step
         cand_map = {str(k): str(v) for k, v in candidate.items()}
         cand_sha = _sha256_mapping(cand_map)
@@ -446,6 +523,7 @@ class HarborTargetAdapter:
                         cand_sha=cand_sha,
                         on_progress=on_progress,
                         baseline_only=baseline_only,
+                        trial_id=trial_id,
                     )
             return blocked()
 
@@ -467,6 +545,8 @@ class HarborTargetAdapter:
                     verify_kwargs["on_progress"] = on_progress
                 if "slot_tag" in v_params:
                     verify_kwargs["slot_tag"] = slot.tag
+                if "trial_id" in v_params:
+                    verify_kwargs["trial_id"] = trial_id
                 if research is not None and "research" in v_params:
                     verify_kwargs["research"] = research
                 if remaining_wall is not None and "remaining_wall" in v_params:
@@ -488,6 +568,8 @@ class HarborTargetAdapter:
                 if slot.resume_prompt:
                     sb_kwargs["resume_prompt"] = slot.resume_prompt
             parameters = inspect.signature(sb.execute_bundle).parameters
+            if "trial_id" in parameters:
+                sb_kwargs["trial_id"] = trial_id
             if research is not None and "research" in parameters:
                 sb_kwargs["research"] = research
             if on_progress is not None and "on_progress" in parameters:
@@ -539,6 +621,9 @@ class HarborTargetAdapter:
 
 class CallbackTargetAdapter:
     """Adapts a Python `evaluate(candidate, example)` callback + `train`/`val`/`heldout` splits."""
+
+    # `evaluate_slot` scores the candidate it is given; a critic RERUN can re-score it.
+    rescores_fixed_candidate = True
 
     def __init__(
         self,
@@ -717,6 +802,9 @@ class CallbackTargetAdapter:
 class WorkspaceTargetAdapter:
     """Deterministic $0 workspace/suite adapter for local request files and loopback smoke runs."""
 
+    # `evaluate_slot` scores the candidate it is given; a critic RERUN can re-score it.
+    rescores_fixed_candidate = True
+
     def __init__(
         self,
         *,
@@ -815,6 +903,7 @@ def build_target_adapter(
                 harness=str(getattr(target, "harness", "prompt_program")),
                 provider=str(getattr(target, "provider", "loopback")),
                 timeout_seconds=float(getattr(target, "timeout_seconds", 30)),
+                pins=getattr(target, "pins", None),
             )
         if hasattr(target, "workspace"):
             placement = resolve_sandbox_placement(
@@ -832,6 +921,8 @@ def build_target_adapter(
                 placement=placement,
                 workers=int(getattr(request, "workers", 1) or 1),
                 max_wall_seconds=float(getattr(request, "max_wall_seconds", 1200.0) or 1200.0),
+                pins=getattr(target, "pins", None),
+                image_resolver=getattr(target, "image_resolver", None),
             )
         raise TypeError(f"Unsupported autoresearch target type: {type(target).__name__}")
     if evaluate is not None:

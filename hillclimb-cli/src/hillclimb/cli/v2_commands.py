@@ -18,7 +18,9 @@ from ..client import Client, Command, Run, launch as _default_launch
 from ..config_toml import compile_plan_to_daemon_campaign
 from ..config_toml._common import OptimizerConfigError
 from ..config_toml.native_craftax import CRAFTAX_SUITE, ShoalOriginUnknown
+from ..target_admission import require_container_target_capabilities
 from ..logs import ExitCode, PreflightCode, PreflightError, exit_code_for_status, open_run_client
+from ..operator_glyph import OperatorError
 from ..request import (
     Communication,
     ExecutionMode,
@@ -77,6 +79,9 @@ def apply_cli_v2_overrides(req: RunRequest, arguments: argparse.Namespace) -> Ru
     if posture is not None:
         cur_pref = out.preferences or Preferences()
         out = replace(out, preferences=replace(cur_pref, posture=Posture(str(posture))))
+
+    if getattr(arguments, "experimental", False):
+        out = replace(out, experimental=True)
 
     q_mode = getattr(arguments, "question_mode", None)
     if q_mode is not None:
@@ -147,10 +152,14 @@ def execute_v2_run(
             interactive_tty=sys.stdout.isatty() and not plain_mode,
         )
     except RequestRefusalError as refusal:
-        from ..launcher import AlgorithmNotShipped
-        if isinstance(refusal.__cause__, AlgorithmNotShipped):
+        from ..launcher import ReleaseAlgorithmRefusal
+        if isinstance(refusal.__cause__, ReleaseAlgorithmRefusal):
             raise refusal.__cause__
-        raise PreflightError(f"{refusal.code}: {refusal}") from refusal
+        raise
+
+    project_id = getattr(arguments, "project", None)
+    if project_id is not None and plan.engine_family != "autoresearch":
+        raise OperatorError("project_ar_only", "--project is available for AR-SINGLE and AR-SWARM.")
 
     native_craftax = plan.target is not None and plan.target.suite == CRAFTAX_SUITE
     campaign = None
@@ -178,12 +187,16 @@ def execute_v2_run(
             _result(projection)
         return int(ExitCode.COMPLETED)
 
+    if project_id is None and plan.engine_family == "autoresearch":
+        raise OperatorError("project_required", "Supply --project for an AR run (a dry run needs none).")
     run = Run.locate(run_id, getattr(arguments, "directory", None))
     if plan.engine_family == "autoresearch":
+        # The run's operator binds it to the project with the directory it really uses.
         receipt, _ = run_plan_autoresearch(
             plan,
             output_dir=arguments.directory or run.directory,
             run_id=str(run_id),
+            project_id=project_id,
         )
         _result(receipt.to_dict())
         return exit_code_for_status({"status": receipt.status})
@@ -199,6 +212,8 @@ def execute_v2_run(
                 code=PreflightCode.SHOAL_GRANT_MISSING,
             )
         _bind_craftax_wall_limit(campaign, run, plan.wall_time_seconds_max)
+    # Refuse a container target that cannot serve a fresh rollout before the daemon books spend.
+    require_container_target_capabilities(campaign)
     run.directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w+", dir=run.directory.parent, suffix=".json") as tmp:
         tmp.write(json.dumps(campaign))

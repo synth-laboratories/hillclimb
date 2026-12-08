@@ -28,9 +28,12 @@ def build_local_v2_payload(
     profile: str, message: str, *, workers: Optional[int], cap_usd: float,
     model: Optional[str], workspace: Optional[str], suite: Optional[str],
     reasoning_effort: Optional[str], sandbox_backend: Optional[str],
-    wall_time_seconds: Optional[int], preset: Optional[str],
+    wall_time_seconds: Optional[int], preset: Optional[str], experimental: bool = False,
 ) -> dict[str, Any]:
-    """Build the local `synth.run.request.v2` payload from a workspace or preset."""
+    """Build the local `synth.run.request.v2` payload from a workspace or preset.
+
+    `experimental` carries the operator's opt-in for an experimental algorithm.
+    """
     cap_amount = f"{cap_usd:.2f}"
     if not math.isfinite(cap_usd) or float(cap_amount) <= 0:
         raise ValueError("cap_usd must represent a positive USD amount")
@@ -42,6 +45,7 @@ def build_local_v2_payload(
             "model": model, "workspace": workspace, "suite": suite,
             "reasoning_effort": reasoning_effort, "sandbox_backend": sandbox_backend,
             "wall_time_seconds": wall_time_seconds, "preset": preset,
+            "experimental": experimental,
         })
     if not workspace:
         raise ValueError("Local preflight requires a v2 launch with --workspace or --preset")
@@ -94,6 +98,8 @@ def build_local_v2_payload(
     }
     if message.strip():
         payload["preferences"] = {"guidance": [{"id": "g1", "text": message.strip()}]}
+    if experimental:
+        payload["experimental"] = True
     return payload
 
 
@@ -211,7 +217,7 @@ def parse_launch_command(line: str) -> dict[str, Any]:
     if len(tokens) < 2:
         raise ValueError(
             "usage: /launch <profile|--preset NAME> [--workspace PATH] "
-            "[--workers N] [--cap USD] [--wall-time-seconds N] [--cloud|--local] [--preflight] [message]"
+            "[--workers N] [--cap USD] [--wall-time-seconds N] [--cloud|--local] [--preflight] [--experimental] [message]"
         )
     raw_profile = "" if tokens[1] == "--preset" else tokens[1].strip().lower()
     if raw_profile == "inkling":
@@ -241,6 +247,7 @@ def parse_launch_command(line: str) -> dict[str, Any]:
     research_task: str | None = None
     objective_metric: dict[str, str] | None = None
     preflight = False
+    experimental = False
     local_options: dict[str, str] = {}
     msg_parts: list[str] = []
     idx = 2 if raw_profile else 1
@@ -272,6 +279,10 @@ def parse_launch_command(line: str) -> dict[str, Any]:
             idx += 1
         elif tok == "--preflight":
             preflight = True
+            idx += 1
+        elif tok == "--experimental":
+            # Opt in to an experimental algorithm (AR-single/AR-swarm in 0.3.0).
+            experimental = True
             idx += 1
         elif tok in {"--workspace", "--preset", "--suite", "--sandbox-backend"}:
             if idx + 1 >= len(tokens) or tokens[idx + 1].startswith("-"):
@@ -321,4 +332,5 @@ def parse_launch_command(line: str) -> dict[str, Any]:
         **({"research_task": research_task} if research_task is not None else {}),
         **({"objective_metric": objective_metric} if objective_metric is not None else {}),
         **({"preflight": True} if preflight else {}),
+        **({"experimental": True} if experimental else {}),
     }

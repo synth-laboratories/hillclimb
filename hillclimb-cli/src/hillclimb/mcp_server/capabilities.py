@@ -24,6 +24,7 @@ __all__ = [
     "_SUPPORTED_PROTOCOL_VERSIONS",
     "_probe_daemon_binary",
     "collect_capabilities",
+    "served_tool_definitions",
 ]
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -49,6 +50,35 @@ class McpToolName(StrEnum):
 
 MCP_TOOL_NAMES: tuple[str, ...] = tuple(item.value for item in McpToolName)
 
+
+def served_tool_definitions() -> list[dict[str, object]]:
+    """The tool definitions the stdio operator server serves from ``tools/list``.
+
+    ``capabilities.mcp.tools`` advertises exactly these names, so discovery never drifts
+    from what ``tools/list`` serves.
+    """
+    from .evidence import evidence_tool_definitions
+    from .harbor_tools import harbor_tool_definitions
+    from .schemas import _tool_definitions
+
+    return [
+        *_tool_definitions(include_session_tools=True),
+        *evidence_tool_definitions(),
+        *harbor_tool_definitions(),
+    ]
+
+
+
+# Fallback when the package metadata is absent (a source checkout without an install).
+_SOURCE_VERSION = "0.3.0"
+
+
+def package_version() -> str:
+    """The installed synth-hillclimb version, for CLI capabilities and MCP serverInfo."""
+    try:
+        return importlib.metadata.version("synth-hillclimb")
+    except importlib.metadata.PackageNotFoundError:
+        return _SOURCE_VERSION
 
 def _probe_daemon_binary(daemon: str) -> dict[str, object]:
     daemon_path = Path(daemon)
@@ -96,10 +126,7 @@ def collect_capabilities(
     auth_token_env: Optional[str] = None,
 ) -> dict[str, object]:
     """Assemble live daemon, RunPlanner, template, and dual-profile MCP capability metadata."""
-    try:
-        cli_version = importlib.metadata.version("synth-hillclimb")
-    except importlib.metadata.PackageNotFoundError:
-        cli_version = "0.2.2"
+    cli_version = package_version()
 
     source = launcher.local_source()
     registry: Optional[dict[str, object]] = None
@@ -159,7 +186,7 @@ def collect_capabilities(
         "mcp": {
             "transport": "stdio",
             "profiles": ["operator", "agent_slot"],
-            "tools": list(MCP_TOOL_NAMES),
+            "tools": [str(definition["name"]) for definition in served_tool_definitions()],
             "resources": [
                 "hillclimb://skills/{skill_name}",
                 "hillclimb://runs/{run_id}/status",

@@ -35,6 +35,7 @@ from .enums import (
     TargetKind,
 )
 from .errors import Money, RequestRefusalError
+from .model_routes import ModelRouteSpec
 from .pillars_core import (
     AllowOnly,
     CandidateConstraints,
@@ -438,8 +439,16 @@ class ExecutionOverride:
     sandbox_placement: Optional[SandboxPlacementOverride] = None
     allow_topology_skill_override: bool = False
     controller_options: Optional[Mapping[str, object]] = None
+    # Pinned candidate-executor and verifier routes (SYN-6472).
+    executor_route: Optional[ModelRouteSpec] = None
+    verifier_route: Optional[ModelRouteSpec] = None
+    require_separate_verifier: Optional[bool] = None
 
     def __post_init__(self) -> None:
+        if self.executor_route is not None:
+            self.executor_route.validate(field="execution_override.executor_route")
+        if self.verifier_route is not None:
+            self.verifier_route.validate(field="execution_override.verifier_route")
         resolved_opt: Optional[OptimizerType] = None
         if self.optimizer_type is not None:
             if isinstance(self.optimizer_type, OptimizerType):
@@ -522,6 +531,8 @@ class RunRequest:
     affordances: Optional[Affordances] = None
     communication: Optional[Communication] = None
     execution_override: Optional[ExecutionOverride] = None
+    # Explicit opt-in to experimental release algorithms (AR-SINGLE, AR-SWARM in 0.3.0).
+    experimental: bool = False
     source_path: Optional[Path] = None
     target: object | None = field(default=None, repr=False, compare=False)
 
@@ -533,6 +544,8 @@ class RunRequest:
                 field="schema_version",
             )
         object.__setattr__(self, "execution_mode", ExecutionMode(self.execution_mode))
+        if type(self.experimental) is not bool:
+            raise RequestRefusalError("experimental must be a boolean", field="experimental")
         if self.random_seed is not None and (
             type(self.random_seed) is not int or self.random_seed < 0
         ):

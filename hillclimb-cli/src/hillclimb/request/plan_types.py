@@ -11,7 +11,6 @@ from ..config_toml.write_mask import WriteMaskConfig
 from .pillars import (
     AllowOnly,
     Constraints,
-    Domicile,
     Exclude,
     ExecutionMode,
     ExploreBias,
@@ -30,6 +29,8 @@ from .pillars import (
     TargetSpec,
     Tradeoffs,
 )
+from .model_routes import RunModelRoutes
+from .planner_model_catalog import DEFAULT_MODEL_CATALOG, ModelCandidate
 from .skills import SkillBundle
 
 __all__ = [
@@ -44,36 +45,6 @@ __all__ = [
 
 RESOLVED_PLAN_SCHEMA_V2 = "synth.run.resolved-plan.v2"
 DEFAULT_SANDBOX_BACKENDS: tuple[str, ...] = ("modal", "daytona", "e2b", "boat", "docker")
-
-
-@dataclass(frozen=True, slots=True)
-class ModelCandidate:
-    """Catalog entry used by ``RunPlanner`` to intersect routing, domicile, and role tiers."""
-
-    model_id: str
-    provider: str
-    domicile: Domicile
-    tier: str  # "fast" | "balanced" | "strong"
-    relative_cost: float
-
-
-DEFAULT_MODEL_CATALOG: tuple[ModelCandidate, ...] = (
-    ModelCandidate("morph/morph-dsv41flash", "morph", Domicile.US_ONLY, "fast", 0.12),
-    ModelCandidate("morph/morph-kimik31", "morph", Domicile.US_ONLY, "balanced", 0.60),
-    ModelCandidate("morph/morph-glm53-744b", "morph", Domicile.US_ONLY, "strong", 0.50),
-    ModelCandidate("anthropic/claude-haiku-4", "anthropic", Domicile.US_ONLY, "fast", 0.80),
-    ModelCandidate("anthropic/claude-sonnet-4", "anthropic", Domicile.US_ONLY, "strong", 3.00),
-    ModelCandidate("google/gemini-2.5-flash", "google", Domicile.US_ONLY, "fast", 0.30),
-    ModelCandidate("google/gemini-2.5-pro", "google", Domicile.US_ONLY, "strong", 1.25),
-    ModelCandidate("openrouter/deepseek-v3", "openrouter", Domicile.UNRESTRICTED, "balanced", 0.27),
-    ModelCandidate("openrouter/qwen3-235b", "openrouter", Domicile.US_OR_EUROPE, "strong", 0.90),
-    ModelCandidate("openai/gpt-5-mini", "openai", Domicile.US_ONLY, "fast", 0.25),
-    ModelCandidate("openai/gpt-5", "openai", Domicile.US_ONLY, "strong", 1.25),
-    ModelCandidate("synth/inkling-2-mini", "synth", Domicile.US_ONLY, "balanced", 0.25),
-    ModelCandidate("synth/inkling-2-mini-dedicated", "synth", Domicile.US_ONLY, "strong", 0.50),
-    ModelCandidate("shoal/inkling-2-mini", "shoal", Domicile.US_ONLY, "balanced", 0.25),
-    ModelCandidate("shoal/inkling-2-mini-dedicated", "shoal", Domicile.US_ONLY, "strong", 0.50),
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,9 +137,11 @@ class ResolvedRunPlan:
     field_sources: Mapping[str, ResolutionSource]
     rationale: str
     request: RunRequest
+    # Proposer/executor/verifier routes (SYN-6472). Digest-covered only when the request pins one.
+    model_routes: RunModelRoutes
 
     def to_body_dict(self) -> dict[str, object]:
-        return {
+        body: dict[str, object] = {
             "schema_version": self.schema_version,
             "request_digest_sha256": self.request_digest_sha256,
             "execution_mode": self.execution_mode.value,
@@ -186,6 +159,12 @@ class ResolvedRunPlan:
                 "base_url": self.target.base_url,
                 "suite": self.target.suite,
                 "timeout_seconds": self.target.timeout_seconds,
+                # Present only when pinned so unpinned plan digests are unchanged.
+                **(
+                    {"pins": self.target.pins.to_dict()}
+                    if self.target.pins is not None and not self.target.pins.is_empty
+                    else {}
+                ),
             }
             if self.target is not None
             else None,
@@ -251,6 +230,13 @@ class ResolvedRunPlan:
             "field_sources": {k: v.value for k, v in sorted(self.field_sources.items())},
             "rationale": self.rationale,
         }
+        if self.model_routes.is_request_pinned:
+            body["model_routes"] = self.model_routes.to_dict()
+        return body
+
+    def model_routes_dict(self) -> dict[str, object]:
+        """Every run's routes, pinned or derived; receipts and events carry this."""
+        return self.model_routes.to_dict()
 
     def to_dict(self) -> dict[str, object]:
         body = self.to_body_dict()

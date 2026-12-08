@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 import stat
 import subprocess
 import time
@@ -18,11 +19,15 @@ from uuid import UUID, uuid4
 import httpx
 
 from .removed_knobs import ROUNDS_REMOVED_MESSAGE
+from .typed_errors import ErrorCode
 
 __all__ = [
     "Client",
     "Command",
     "CommandOutcomeUnknown",
+    "DaemonExited",
+    "DaemonNotRunning",
+    "RunNotFound",
     "Event",
     "HillclimbError",
     "Run",
@@ -51,6 +56,105 @@ class LaunchRefusal(HillclimbError):
         self.code = code
         self.next_action = next_action
         self.exit_code = exit_code
+
+
+class DaemonNotRunning(LaunchRefusal):
+    """No daemon accepts connections on the run's socket: a state fault, not transient."""
+
+    def __init__(self, run_id: UUID) -> None:
+        self.run_id = run_id
+        super().__init__(
+            ErrorCode.DAEMON_NOT_RUNNING,
+            f"The daemon for run {run_id} is not running. Restart it with "
+            f"`hillclimb resume {run_id}`, or read the run without it with "
+            f"`hillclimb status {run_id} --offline` / `hillclimb results {run_id}`.",
+            2,
+        )
+
+
+class RunNotFound(LaunchRefusal):
+    """No run directory exists for the requested run ID."""
+
+    def __init__(self, run_id: UUID, directory: Path) -> None:
+        self.run_id = run_id
+        super().__init__(
+            ErrorCode.RUN_NOT_FOUND,
+            f"No run {run_id} at {directory}. Check the run ID (runs live under "
+            "$HILLCLIMB_HOME/runs, default ~/.hillclimb/runs) and pass --directory for a run "
+            "kept elsewhere.",
+            2,
+        )
+
+
+# Typed refusal codes the daemon embeds in its own `Error: "{...}"` line; each is a
+# deterministic configuration refusal (exit 2), the same as the CLI's release refusals.
+DAEMON_TYPED_REFUSAL_CODES = frozenset(
+    {
+        "experimental_opt_in_required",
+        "algorithm_not_shipped",
+        "topology_not_temper_backed",
+        "temper_backend_mismatch",
+        "temper_backend_required",
+    }
+)
+
+
+def _daemon_refusal(cause: str) -> tuple[str, Optional[dict[str, object]]]:
+    """Classify the daemon's last error line: a typed refusal, a config refusal, or an exit."""
+    if cause.startswith("Error: Error("):
+        # serde failed to read the campaign file.
+        return "campaign_config_invalid", None
+    if not cause.startswith('Error: "'):
+        return "daemon_exited", None
+    # Every engine error (validation, SQLite, I/O, held lock, revision gate) is a `String`
+    # printed as `Error: "<Debug-escaped string>"`, so a plain string is not evidence of a
+    # config fault: it stays a retryable `daemon_exited`. Only a typed JSON payload refuses.
+    try:
+        text = json.loads(cause.removeprefix("Error: "))
+    except json.JSONDecodeError:
+        return "daemon_exited", None
+    if isinstance(text, str):
+        start = text.find("{")
+        if start >= 0:
+            try:
+                payload = json.loads(text[start:])
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict) and isinstance(payload.get("code"), str):
+                code = payload["code"]
+                return (code if code in DAEMON_TYPED_REFUSAL_CODES else "campaign_config_invalid"), payload
+    return "daemon_exited", None
+
+
+class DaemonExited(HillclimbError):
+    """The daemon exited before it served its first status; ``cause`` is its own error line."""
+
+    def __init__(self, exit_status: int, cause: str, log_path: Path) -> None:
+        # A daemon that refuses its campaign (serde parse error, `validate()` string, or a typed
+        # release refusal) is a deterministic configuration error; anything else is a runtime exit.
+        # Both carry the daemon's own cause rather than a bare exit status.
+        self.code, self.refusal = _daemon_refusal(cause)
+        self.exit_status = exit_status
+        self.cause = cause
+        self.log_path = log_path
+        self.exit_code = 75 if self.code == "daemon_exited" else 2
+        super().__init__(f"daemon exited with status {exit_status}: {cause}; see {log_path}")
+
+
+_DAEMON_CAUSE_BYTES = 4096
+
+
+def _daemon_exit_cause(log_path: Path, offset: int) -> str:
+    """Return the last non-empty line the daemon wrote to its log after ``offset``."""
+    try:
+        with log_path.open("rb") as log:
+            size = log.seek(0, os.SEEK_END)
+            log.seek(max(offset, size - _DAEMON_CAUSE_BYTES))
+            tail = log.read().decode("utf-8", errors="replace")
+    except OSError as error:
+        return f"daemon log unreadable: {error}"
+    lines = [line.strip() for line in tail.splitlines() if line.strip()]
+    return lines[-1] if lines else "daemon wrote no error"
 
 
 class CommandOutcomeUnknown(HillclimbError):
@@ -95,7 +199,7 @@ def post_command(
     assert failure is not None, "post_command made no attempt"
     raise CommandOutcomeUnknown(
         op_id, f"{COMMAND_TRANSPORT_ATTEMPTS} attempts failed: {failure}", scope
-    )
+    ) from failure
 
 
 class Command(StrEnum):
@@ -160,12 +264,20 @@ class Client:
     """An HTTP/1.1 connection to an existing local Hillclimb run."""
 
     def __init__(self, run: Run, *, timeout: float = READ_TIMEOUT_SECONDS) -> None:
+        self._run_id = run.run_id
+        self._run_directory = run.directory
         self._http = httpx.Client(
             base_url="http://localhost",
             transport=httpx.HTTPTransport(uds=str(run.socket)),
             timeout=timeout,
             trust_env=False,
         )
+
+    def _unreachable(self) -> LaunchRefusal:
+        """The typed refusal for a socket nothing accepts on: missing run or stopped daemon."""
+        if not self._run_directory.is_dir():
+            return RunNotFound(self._run_id, self._run_directory)
+        return DaemonNotRunning(self._run_id)
 
     def __enter__(self) -> Client:
         return self
@@ -215,6 +327,22 @@ class Client:
         if command not in commands_with_value and value is not None:
             raise HillclimbError(f"{command} does not take a value")
         identifier = op_id if op_id is not None else uuid4()
+        try:
+            return self._post_command(command, value, identifier, expected_epoch, enqueue)
+        except CommandOutcomeUnknown as error:
+            # Every attempt failed to connect, so the daemon never received the op.
+            if isinstance(error.__cause__, httpx.ConnectError):
+                raise self._unreachable() from error
+            raise
+
+    def _post_command(
+        self,
+        command: Command,
+        value: Optional[str | int | Json],
+        identifier: UUID,
+        expected_epoch: Optional[int],
+        enqueue: bool,
+    ) -> Json:
         return post_command(
             self._http,
             "/v1/commands?enqueue=true" if enqueue else "/v1/commands",
@@ -262,12 +390,16 @@ class Client:
                     response.read()
                     self._ensure_success(response)
                 yield from _event_frames(response.iter_lines(), after_seq)
+        except httpx.ConnectError as error:
+            raise self._unreachable() from error
         except httpx.RequestError as error:
             raise HillclimbError(f"event stream disconnected: {error}") from error
 
     def _json(self, method: str, route: str, body: Optional[Json] = None) -> Json:
         try:
             response = self._http.request(method, route, json=body)
+        except httpx.ConnectError as error:
+            raise self._unreachable() from error
         except httpx.RequestError as error:
             raise HillclimbError(f"{method} {route}: {error}") from error
         self._ensure_success(response)
@@ -321,6 +453,7 @@ def launch(
     config: Optional[Path] = None,
     tick_millis: Optional[int] = None,
     env: Optional[Mapping[str, str]] = None,
+    experimental: bool = False,
 ) -> Json:
     """Launch a detached Rust daemon and check server readiness before returning."""
     run.socket.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -345,12 +478,16 @@ def launch(
         arguments.extend(("--config", str(config.resolve())))
     if tick_millis is not None:
         arguments.extend(("--tick-millis", str(tick_millis)))
+    if experimental and mode == "run":
+        # The caller's explicit opt-in into an experimental release algorithm.
+        arguments.append("--experimental")
     if mode == "resume":
         return _spawn(run, arguments, env)
     # The private, per-run claim serializes launch requests across CLI invocations.
     # It contains only a digest and survives a client crash or daemon shutdown.
     request = {"mode": mode, "directory": str(run.directory), "daemon": daemon,
-               "algorithm": algorithm, "seed": seed, "tick_millis": tick_millis, "config": None}
+               "algorithm": algorithm, "seed": seed, "tick_millis": tick_millis, "config": None,
+               **({"experimental": True} if experimental else {})}
     if config is not None:
         with config.open("rb") as stream:
             request["config"] = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -400,6 +537,7 @@ def _spawn(run: Run, arguments: list[str], env: Optional[Mapping[str, str]]) -> 
             log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600
         )
         with os.fdopen(descriptor, "ab") as log:
+            log_offset = os.fstat(log.fileno()).st_size
             process = subprocess.Popen(
                 arguments,
                 stdin=subprocess.DEVNULL,
@@ -412,12 +550,34 @@ def _spawn(run: Run, arguments: list[str], env: Optional[Mapping[str, str]]) -> 
     except OSError as error:
         raise HillclimbError(f"could not execute {arguments[0]}: {error}") from error
 
+    try:
+        return _await_spawned_daemon(run, process, log_path, log_offset)
+    except BaseException:
+        # Nobody owns a daemon whose readiness was never confirmed: stop it rather than orphan it.
+        # The daemon leads its own session, so its pgid is its pid: kill the whole group so
+        # agent or container helpers it already forked do not survive the leader (P5).
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        if process.poll() is None:
+            process.kill()
+            try:
+                process.wait(timeout=START_PROBE_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+
+
+def _await_spawned_daemon(
+    run: Run, process: subprocess.Popen[bytes], log_path: Path, log_offset: int
+) -> Json:
     deadline = time.monotonic() + START_TIMEOUT_SECONDS
     with Client(run, timeout=START_PROBE_SECONDS) as client:
         while time.monotonic() < deadline:
             if process.poll() is not None:
-                raise HillclimbError(
-                    f"daemon exited with status {process.returncode}; see {log_path}"
+                raise DaemonExited(
+                    process.returncode, _daemon_exit_cause(log_path, log_offset), log_path
                 )
             try:
                 status = client.status()

@@ -17,7 +17,7 @@ import threading
 import time
 from types import MappingProxyType
 from typing import Any, Optional
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .sandboxes.research_mailbox import ResearchHooks, role_permissions
 from ..candidate_handoff import (
@@ -30,6 +30,7 @@ from ..candidate_handoff import (
     craftax_verification_reserve,
 )
 from ..ar_phase import ARPhase
+from ..provider_policy import SUBSCRIPTION_PROVIDERS
 from ..evaluation_progress import EvaluationProgress, merge_evaluation_progress
 from ..config_toml import (
     AggregationMode as LegacyAggMode,
@@ -51,7 +52,9 @@ from ..request.pillars import (
     TargetKind,
 )
 from ..request.plan_types import ResolvedRunPlan
+from ..request.model_routes import RouteRole
 from ..sdk.receipt import RunReceipt
+from ..sdk.targets import HarborTarget
 from .ledger import append_jsonl_record
 from .pricing import estimate_agent_cost_usd
 from .proposers import ProposerFn, default_loopback_proposer, normalize_proposal as _normalize_proposal
@@ -70,6 +73,25 @@ from .target import (
     TargetEvalResult,
     TargetEvalStatus,
     WorkspaceTargetAdapter,
+)
+from .temper_checkpoint import (
+    TemperCheckpoint,
+    TemperCheckpointError,
+    last_event_seq,
+    plan_digest,
+    lane_turns_seen,
+    unsettled_slot_tags,
+    write_checkpoint,
+)
+from .role_roster import RoleModelRoster
+from .temper_operator_factory import build_temper_operator
+from .temper_prereg import PreRegistration, evaluator_identity, freeze_preregistration, preregister
+from .temper_operator import (
+    ControlAction,
+    PromotionReview,
+    ReviewDecision,
+    ReviewVerdict,
+    TemperOperator,
 )
 from .temper_machine import (
     DispatchLaneIntent,
@@ -91,6 +113,30 @@ from .topologies import (
 __all__ = ["build_plan_target_adapter", "run_plan_autoresearch"]
 
 _SWARM_CHECKPOINT_QUEUE_LIMIT = 4
+
+# Consecutive lane crashes (per pool lane) after which the swarm stops instead of churning.
+LANE_FAILURE_STOP_THRESHOLD = 2
+
+# Stop reason when a run with a USD cap made a metered model call whose charge is unknown.
+# Unknown is never $0: the cap cannot be enforced, so the run stops before its next paid call.
+# Per run only: a later run (or another project) starts clean.
+SPEND_UNKNOWN_REASON = "spend_unknown"
+SPEND_UNKNOWN_NEXT_ACTION = (
+    "Inspect model_usage (unpriced_calls) in summary.json, then add a price for the route or "
+    "start a new run on a priced route; the unknown charge stays recorded as unknown."
+)
+
+
+def _terminal_status(stop_reason: Optional[str]) -> str:
+    """`failed` when every lane kept crashing; `cancelled` on cancel; otherwise `completed`."""
+    return {"cancelled": "cancelled", "lane_failures": "failed"}.get(stop_reason or "", "completed")
+
+
+def _checkpoint_lane_turns(raw: object) -> dict[int, int]:
+    """A swarm topology's `lane_turns` meta as the checkpoint stores it (empty otherwise)."""
+    if not isinstance(raw, Mapping):
+        return {}
+    return {int(lane): int(turn) for lane, turn in raw.items()}
 
 
 def _policy_sha(candidate: Mapping[str, str]) -> str:
@@ -147,6 +193,33 @@ def _to_legacy_objectives_cfg(plan: ResolvedRunPlan) -> ObjectivesConfig:
     )
 
 
+RERUN_DISPATCH_BLOCKED = "rerun dispatch blocked: run stopped"
+
+
+def _preregistration(
+    plan: ResolvedRunPlan, adapter: object, *, run_id: str, baseline_policy_id: str,
+    primary_metric: str, minimize: bool, commit_delta_min: float,
+) -> PreRegistration:
+    """The run's pre-registration: baseline, evaluator digest, success criterion and limits."""
+    def micros(value: Optional[int]) -> Optional[float]:
+        return None if value is None else value / 1_000_000.0
+
+    return preregister(
+        run_id=run_id, plan_digest=plan_digest(plan), baseline_policy_id=baseline_policy_id,
+        evaluator=evaluator_identity(adapter), primary_metric=primary_metric, minimize=minimize,
+        commit_delta_min=float(commit_delta_min),
+        limits={
+            "wall_time_seconds_max": float(plan.wall_time_seconds_max),
+            "cost_usd_max": micros(plan.cost_usd_max_micros),
+            "llm_cost_usd_max": micros(plan.llm_cost_usd_max_micros),
+            "sandbox_cost_usd_max": micros(plan.sandbox_cost_usd_max_micros),
+            "tokens_max": None if plan.tokens_max is None else float(plan.tokens_max),
+            "evaluations_max": None if plan.evaluations_max is None else float(plan.evaluations_max),
+            "plateau_seconds_max": float(plan.plateau_seconds_max),
+        },
+    )
+
+
 def build_plan_target_adapter(
     plan: ResolvedRunPlan,
     *,
@@ -194,6 +267,7 @@ def build_plan_target_adapter(
             base_url=plan.target.base_url,
             tasks=dict(plan.target.tasks or {}),
             seed_policy=seed_pol,
+            pins=plan.target.pins,
         )
     if (
         plan.target is not None
@@ -217,6 +291,8 @@ def build_plan_target_adapter(
             placement=placement,
             workers=plan.workers,
             max_wall_seconds=float(plan.wall_time_seconds_max),
+            pins=plan.target.pins,
+            image_resolver=raw_target.image_resolver if isinstance(raw_target, HarborTarget) else None,
         )
     return WorkspaceTargetAdapter(
         suite=suite_name,
@@ -224,9 +300,22 @@ def build_plan_target_adapter(
     )
 
 
-def run_plan_autoresearch(
+def run_plan_autoresearch(plan: ResolvedRunPlan, **options: Any) -> tuple[RunReceipt, tuple[dict[str, object], ...]]:
+    """Run `_run_plan_autoresearch`, then close the operator it built, whether or not the run fails."""
+    built: list[TemperOperator] = []
+    try:
+        return _run_plan_autoresearch(plan, _built_operators=built, **options)
+    finally:
+        for owned in built:
+            close = getattr(owned, "close", None)
+            if callable(close):
+                close()
+
+
+def _run_plan_autoresearch(
     plan: ResolvedRunPlan,
     *,
+    _built_operators: Optional[list[TemperOperator]] = None,
     target: Optional[AutoresearchTarget] = None,
     proposer: Optional[ProposerFn] = None,
     evaluate: Optional[Callable[..., Any]] = None,
@@ -246,8 +335,16 @@ def run_plan_autoresearch(
     wall_deadline_epoch: Optional[float] = None,
     remaining_wall_seconds: Optional[Callable[[], float]] = None,
     use_native_daemon: Optional[bool] = None,
+    project_id: UUID | None = None,
+    operator: Optional[TemperOperator] = None,
+    resume: Optional[TemperCheckpoint] = None,
+    operator_roster: Optional[RoleModelRoster] = None,
 ) -> tuple[RunReceipt, tuple[dict[str, object], ...]]:
     """Execute a ``ResolvedRunPlan`` across ``autoresearch`` enforcing all 6 declarative pillars.
+
+    ``operator`` connects a Temper-path run to the operator layer (critic review, Glyph and
+    report sinks, budget control, user replies); see ``temper_operator``. ``resume`` continues
+    a Temper-path run from its last checkpoint after a gateway restart; see ``temper_checkpoint``.
 
     ``limit_stop`` names the limit that set ``stop_event`` (e.g. a supervisor wall watchdog);
     without one a set ``stop_event`` means ``cancelled``. The gateway supplies
@@ -257,6 +354,10 @@ def run_plan_autoresearch(
         run_plan_via_native_daemon,
         should_route_plan_to_native_daemon,
     )
+    from ..launcher import require_temper_backend
+
+    if plan.execution_mode is not ExecutionMode.SYNTHETIC:
+        require_temper_backend(plan.algorithm, plan.topology)
 
     if should_route_plan_to_native_daemon(
         plan,
@@ -272,6 +373,7 @@ def run_plan_autoresearch(
             on_event=on_event,
             stop_event=stop_event,
             pause_event=pause_event,
+            **({"project_id": project_id} if project_id is not None else {}),
         )
     is_loopback = plan.execution_mode in (ExecutionMode.LOOPBACK, ExecutionMode.SYNTHETIC)
     adapter = target or build_plan_target_adapter(
@@ -292,7 +394,18 @@ def run_plan_autoresearch(
             )
         if proposer is None and not isinstance(adapter, HarborTargetAdapter):
             raise ValueError("Live autoresearch requires an explicit proposer callable")
+    # Resolve the target's image/evaluator identity before any trial: a pin mismatch refuses here.
+    target_identity = (
+        adapter.run_identity_receipt()
+        if isinstance(adapter, (HarborTargetAdapter, ContainerTargetAdapter))
+        else None
+    )
 
+    if run_id is None and project_id is not None:
+        # Project membership is keyed by a UUIDv7 run ID (Glyph `project_run`), as the CLI mints.
+        from ..sdk._common import _new_run_id
+
+        run_id = str(_new_run_id())
     resolved_run_id = run_id or f"ar-{plan.topology or 'single'}-{uuid4().hex[:12]}"
     resolved_out = (
         Path(output_dir).expanduser().resolve()
@@ -340,8 +453,35 @@ def run_plan_autoresearch(
         roster.verifier_judge,
     }
 
+    plan_routes = plan.model_routes
+
+    def _slot_routes(proposer_model: str) -> dict[str, Optional[str]]:
+        """The three route ids one settled slot ran under (SYN-6472)."""
+        return {
+            "proposer": proposer_model,
+            "executor": plan_routes.route_id_for(RouteRole.EXECUTOR),
+            "verifier": plan_routes.route_id_for(RouteRole.VERIFIER),
+        }
+
     collected_events: list[dict[str, object]] = []
-    event_seq = 0
+    # Every Temper-path run gets the operator layer; tests and embedders may pass their own.
+    op: TemperOperator = operator if operator is not None else build_temper_operator(
+        plan, run_dir=resolved_out, run_id=resolved_run_id, project_id=project_id,
+        roster=operator_roster,
+        # The critic compares against the runner's live incumbent, which survives a resume.
+        incumbent=lambda: dict(champion_map),
+    )
+    if operator is None and _built_operators is not None:
+        _built_operators.append(op)
+    # Candidates the critic rejected (or asked to rerun): excluded from final selection.
+    critic_withheld: set[str] = set()
+    # Candidates the critic accepted as incumbents; with a critic, only these can win selection.
+    critic_accepted: set[str] = set()
+    # User replies already applied to this run, folded into every later slot's brief.
+    operator_guidance: list[dict[str, object]] = []
+    # A resumed run continues after every event already on disk, including ones written
+    # between its last checkpoint and the restart.
+    event_seq = max(resume.event_seq, last_event_seq(events_jsonl)) if resume is not None else 0
     event_lock = threading.Lock()
 
     def _emit(kind: str, payload: Mapping[str, object]) -> None:
@@ -359,11 +499,39 @@ def run_plan_autoresearch(
             }
             collected_events.append(ev)
             append_jsonl_record(events_jsonl, ev)
+        op.observe(ev)
         if on_event is not None:
             on_event(ev)
 
     initial_map = adapter.initial_candidate()
     seed_policy_id = _policy_sha(initial_map)
+    primary_sensor = plan.objectives.primary or "reward"
+    minimize = bool(
+        plan.objectives.metrics and plan.objectives.metrics[0].direction.value == "minimize"
+    )
+    commit_eps = (
+        plan.request.preferences.risk_tolerance.commit_delta_min
+        if (
+            plan.request.preferences
+            and plan.request.preferences.risk_tolerance
+            and plan.request.preferences.risk_tolerance.commit_delta_min is not None
+        )
+        else 1e-9
+    )
+    # Operator-pinned pre-registration, frozen before the seed and the first slot.
+    preregistration = _preregistration(
+        plan, adapter, run_id=resolved_run_id, baseline_policy_id=seed_policy_id,
+        primary_metric=primary_sensor, minimize=minimize, commit_delta_min=commit_eps,
+    )
+    if resume is not None and resume.preregistration_digest != preregistration.digest:
+        raise TemperCheckpointError(
+            "temper_checkpoint_mismatch",
+            f"Checkpoint was pre-registered as {resume.preregistration_digest or 'nothing'}, "
+            f"this run as {preregistration.digest}",
+        )
+    preregistration_citation = preregistration.citation()
+    if freeze_preregistration(resolved_out, preregistration):
+        _emit("preregistered", preregistration.to_dict())
     t_start = time.monotonic()
     deadline = t_start + float(plan.wall_time_seconds_max)
     epoch_deadline = (time.time() + plan.wall_time_seconds_max if wall_deadline_epoch is None else wall_deadline_epoch)
@@ -371,7 +539,8 @@ def run_plan_autoresearch(
         not is_loopback and isinstance(adapter, HarborTargetAdapter) and adapter.supports_craftax_checkpoint
     )
     craftax_handoff = craftax_checkpoints and plan.topology == "single"
-    swarm_verification = craftax_checkpoints and topology.supports_continuous_pool
+    # AR-SINGLE keeps its inline Craftax handoff verification on the one-lane machine.
+    swarm_verification = craftax_checkpoints and topology.supports_continuous_pool and not craftax_handoff
     research = None
     if not is_loopback and isinstance(adapter, HarborTargetAdapter) and adapter.sandbox_provider != "local":
         board = ResearchBoard(resolved_out)
@@ -455,7 +624,7 @@ def run_plan_autoresearch(
         with admit() as admitted:
             if admitted:
                 return adapter.evaluate_slot(slot, candidate, **kwargs)
-        return _abandoned_result(candidate, "dispatch blocked: run stopped")
+        return _abandoned_result(candidate, RERUN_DISPATCH_BLOCKED if slot.role == "rerun" else "dispatch blocked: run stopped")
 
     seed_slot = AgentSlot(
         tag="seed",
@@ -675,7 +844,20 @@ def run_plan_autoresearch(
     )
     seed_abandoned = False
     abandoned_spend = _slot_wait.AbandonedSpend()
-    if live_single_harbor and not adapter.supports_baseline_verifier:
+    if resume is not None:
+        # The seed was evaluated before the restart; its spend is restored with the meters.
+        seed_eval = TargetEvalResult(
+            status=TargetEvalStatus.OK,
+            score=resume.seed_score,
+            raw_score=resume.seed_score,
+            passed=resume.seed_score is not None,
+            wall_seconds=0.0,
+            candidate_map=MappingProxyType(dict(initial_map)),
+            artifact_code=next(iter(initial_map.values()), None),
+            artifact_sha256=seed_policy_id,
+            diagnostics=("seed-restored:checkpoint",),
+        )
+    elif live_single_harbor and not adapter.supports_baseline_verifier:
         seed_eval = TargetEvalResult(
             status=TargetEvalStatus.OK,
             score=None,
@@ -767,19 +949,6 @@ def run_plan_autoresearch(
     )
     last_improve_ts = time.monotonic()
 
-    primary_sensor = plan.objectives.primary or "reward"
-    minimize = bool(
-        plan.objectives.metrics and plan.objectives.metrics[0].direction.value == "minimize"
-    )
-    commit_eps = (
-        plan.request.preferences.risk_tolerance.commit_delta_min
-        if (
-            plan.request.preferences
-            and plan.request.preferences.risk_tolerance
-            and plan.request.preferences.risk_tolerance.commit_delta_min is not None
-        )
-        else 1e-9
-    )
 
     def _extract_candidate_metrics(res: TargetEvalResult) -> dict[str, float]:
         out: dict[str, float] = {}
@@ -839,6 +1008,14 @@ def run_plan_autoresearch(
     saw_spend = saw_llm_spend or saw_sb_spend
     unpriced_tokens = seed_llm_cost is None and bool((seed_eval.input_tokens or 0) + (seed_eval.output_tokens or 0))
     unmeasured_llm_slot = False
+
+    def _metered_route(model: str) -> bool:
+        """A paid model route: not loopback, and not a subscription provider."""
+        provider = model.split("/", 1)[0] if "/" in model else model
+        return not is_loopback and provider not in SUBSCRIPTION_PROVIDERS
+
+    # A metered call in this run has an unknown charge (stops a USD-capped run).
+    metered_spend_unknown = unpriced_tokens and _metered_route(seed_slot.model)
     llm_micros = int(round((seed_llm_cost or 0.0) * 1_000_000))
     sb_micros = int(round((seed_eval.compute_cost_usd or 0.0) * 1_000_000))
     saw_tokens = seed_eval.input_tokens is not None or seed_eval.output_tokens is not None
@@ -1013,7 +1190,10 @@ def run_plan_autoresearch(
             },
             preferences={
                 "posture": plan.posture.value,
-                "guidance": [g.text for g in plan.guidance],
+                "guidance": [
+                    *(g.text for g in plan.guidance),
+                    *(str(entry["text"]) for entry in operator_guidance),
+                ],
             },
             questions_max=plan.questions_max,
             champion={"val_score": champion_score, "policy_id": champion_id},
@@ -1021,12 +1201,12 @@ def run_plan_autoresearch(
             temper_boxes_db=temper_boxes_db,
         )
         _, slot_token = write_slot_bundle_manifest(resolved_out, slot_manifest=slot_manifest)
-        bound_slot = replace(
+        bound_slot = _with_operator_guidance(replace(
             slot,
             slot_token=slot_token,
             startup_brief=ctx_bundle.startup_brief,
             timeout_sec=min(slot.timeout_sec, max(5, int(remaining_wall()))),
-        )
+        ))
 
         base = dict(champion_map)
         if bound_slot.seed_policy_code and base:
@@ -1168,9 +1348,49 @@ def run_plan_autoresearch(
     if seed_eval.status is TargetEvalStatus.OK and seed_score is not None:
         _emit_measurements("baseline", f"seed:{seed_policy_id}", metrics_by_id[seed_policy_id])
 
+    operator_pause: Optional[str] = None
+
+    def _apply_operator_replies(step: int) -> None:
+        """Fold user replies into every later slot's context; each reply applies once."""
+        replies = op.take_replies()
+        if not replies:
+            return
+        for reply in replies:
+            operator_guidance.append({
+                "operation_id": reply.operation_id, "report_id": reply.report_id,
+                "text": reply.text, "step": step,
+            })
+            _emit("reply_applied", {
+                "operation_id": reply.operation_id, "report_id": reply.report_id, "step": step,
+            })
+        op.replies_applied(replies, step=step)
+
+    def _with_operator_guidance(slot: AgentSlot) -> AgentSlot:
+        if not operator_guidance:
+            return slot
+        lines = "\n".join(f"- {entry['text']}" for entry in operator_guidance[-8:])
+        block = f"### Operator guidance (user replies, newest last)\n{lines}"
+        # Workers read `startup_brief`; a forked session reads `resume_prompt` instead.
+        brief = f"{slot.startup_brief}\n\n{block}" if slot.startup_brief else block
+        resume = f"{slot.resume_prompt}\n\n{block}" if slot.resume_prompt else None
+        return replace(slot, startup_brief=brief, resume_prompt=resume)
+
+    def _pause_requested() -> bool:
+        """A user pause, or the operator's budget pause (emitted once per change)."""
+        nonlocal operator_pause
+        control = op.control()
+        reason = control.reason if control is not None and control.action is ControlAction.PAUSE else None
+        if reason != operator_pause:
+            if reason is not None:
+                _emit("operator_paused", {"reason": reason, "detail": dict(control.detail)})
+            else:
+                _emit("operator_resumed", {"reason": operator_pause})
+            operator_pause = reason
+        return (pause_event is not None and pause_event.is_set()) or reason is not None
+
     def _wait_if_paused() -> None:
         while (
-            launch_failure is None and pause_event is not None and pause_event.is_set()
+            launch_failure is None and _pause_requested()
             and remaining_wall() > 0 and not _wall_drain_due()
         ):
             if stop_event is not None and stop_event.is_set():
@@ -1182,6 +1402,9 @@ def run_plan_autoresearch(
             return _external_stop_reason()
         if launch_failure is not None:
             return "agent_launch_failed"
+        control = op.control()
+        if control is not None and control.action is ControlAction.STOP:
+            return control.reason
         if _reached_target(champion_score):
             return "target_score"
         now = time.monotonic()
@@ -1203,6 +1426,8 @@ def run_plan_autoresearch(
             or (plan.sandbox_cost_usd_max_micros is not None and sb_micros >= plan.sandbox_cost_usd_max_micros)
         ):
             return "cost_usd_max"
+        if metered_spend_unknown and (plan.cost_usd_max_micros > 0 or plan.llm_cost_usd_max_micros is not None):
+            return SPEND_UNKNOWN_REASON
         if plan.tokens_max is not None and tokens_acc >= plan.tokens_max:
             return "tokens_max"
         if plan.evaluations_max is not None and metric_calls >= plan.evaluations_max:
@@ -1211,15 +1436,196 @@ def run_plan_autoresearch(
             return "verification_time_reserved"
         return None
 
+    rerun_slots_used: set[str] = set()
+
+    def _rerun_blocker(handoff: CandidateHandoff | None) -> Optional[str]:
+        """Why a RERUN verdict cannot re-evaluate now, or None when it can."""
+        if handoff is not None:
+            return "checkpoint handoffs are verified once on the sealed split"
+        if not getattr(adapter, "rescores_fixed_candidate", False):
+            return f"target {getattr(adapter, 'name', type(adapter).__name__)} cannot re-score a fixed candidate"
+        if plan.evaluations_max is not None and metric_calls >= plan.evaluations_max:
+            return f"evaluations_max {plan.evaluations_max} reached"
+        reason = _check_stop_reason()
+        return f"run is stopping: {reason}" if reason is not None else None
+
+    def _rerun_evaluation(tag: str, step_num: int, candidate: Mapping[str, str]) -> Optional[TargetEvalResult]:
+        """Re-score the same candidate text once; counted toward evaluations and spend.
+
+        None when dispatch admission refused the re-evaluation (nothing ran, nothing counted).
+        """
+        nonlocal metric_calls, llm_micros, sb_micros, saw_spend, saw_llm_spend, saw_sb_spend
+        rerun_tag = f"{tag}-rerun"
+        slot = replace(seed_slot, tag=rerun_tag, role="rerun", seed_policy_code=next(iter(candidate.values()), None))
+        arguments: dict[str, Any] = (
+            {"baseline_only": True, "stop_event": slot_stop, "remaining_wall": remaining_wall}
+            if isinstance(adapter, HarborTargetAdapter) else {}
+        )
+        work_dir = work_root / rerun_tag
+        work_dir.mkdir(parents=True, exist_ok=True)
+        res = _evaluate_slot(slot, dict(candidate), work_dir=work_dir, step=step_num, **arguments)
+        if res.diagnostics == (RERUN_DISPATCH_BLOCKED,):
+            return None
+        metric_calls += 1
+        if res.llm_cost_usd is not None:
+            saw_llm_spend = saw_spend = True
+            llm_micros += int(round(res.llm_cost_usd * 1_000_000))
+        if res.compute_cost_usd is not None:
+            saw_sb_spend = saw_spend = True
+            sb_micros += int(round(res.compute_cost_usd * 1_000_000))
+        return res
+
+    def _review(
+        *, tag: str, step_num: int, cand_id: str, candidate: dict[str, str], metrics: dict[str, float],
+        score: float, split_scores: Mapping[str, float], review_round: int = 0,
+        rerun_scores: tuple[float, ...] = (),
+    ) -> ReviewDecision:
+        nonlocal llm_micros, saw_spend, saw_llm_spend, unpriced_tokens, metered_spend_unknown
+        try:
+            decision = op.review(PromotionReview(
+                candidate_id=cand_id, slot_tag=tag, step=step_num, score=score,
+                incumbent_score=champion_score, metrics=dict(metrics),
+                split_scores=split_scores, candidate=dict(candidate),
+                preregistration=preregistration_citation, review_round=review_round,
+                rerun_scores=rerun_scores,
+            ))
+        except Exception as error:  # the critic gate fails closed
+            decision = ReviewDecision(
+                ReviewVerdict.REJECT, "critic_unavailable", f"{type(error).__name__}: {error}"[:500],
+            )
+        if decision.consult is not None:
+            consult = decision.consult
+            # The critic's model call is run spend: a known charge counts; a metered route
+            # that reports no charge leaves the run's spend unavailable, never zero.
+            if consult.charge_micros is not None:
+                saw_llm_spend = saw_spend = True
+                llm_micros += consult.charge_micros
+            elif consult.provider is not None and consult.provider not in SUBSCRIPTION_PROVIDERS:
+                unpriced_tokens = True
+                metered_spend_unknown = True
+            _emit("critic_consulted", {
+                "step": step_num, "slot_tag": tag, "policy_id": cand_id, "review_round": review_round,
+                **consult.to_payload(),
+                "route": f"{consult.provider}/{consult.model}" if consult.provider and consult.model else None,
+                "verdict": decision.verdict.value, "reason": decision.reason,
+            })
+        return decision
+
+    def _emit_review(
+        *, tag: str, step_num: int, cand_id: str, score: float, decision: ReviewDecision,
+        review_round: int, scores: Sequence[float],
+    ) -> None:
+        _emit("promotion_reviewed", {
+            "step": step_num, "slot_tag": tag, "policy_id": cand_id, "val_score": score,
+            "verdict": decision.verdict.value, "reason": decision.reason,
+            "detail": decision.detail, "reviewer": decision.reviewer,
+            "review_round": review_round, "scores": list(scores),
+            "preregistration_digest": preregistration.digest,
+        })
+
     def _record_verified(
         *, tag: str, step_num: int, cand_id: str, candidate: dict[str, str],
         metrics: dict[str, float], score: float, handoff: CandidateHandoff | None,
     ) -> bool:
         nonlocal champion_score, champion_map, champion_id, last_improve_ts
+        if cand_id in critic_withheld:
+            return False
         feasible_ids.add(cand_id)
         val_scores[cand_id] = score
-        if not _is_better(score, champion_score):
+        split_scores = (
+            {"public": handoff.public_score, "sealed": score}
+            if handoff is not None and handoff.sealed_score is not None
+            else {"evaluation": score}
+        )
+        better = _is_better(score, champion_score)
+        public_gain = "public" in split_scores and _is_better(split_scores["public"], champion_score)
+        if not better and not public_gain:
             return False
+        # A public-only gain is reviewed too, so the critic records why it is not promoted.
+        scores: list[float] = [score]
+        review_round = 0
+        decision = _review(
+            tag=tag, step_num=step_num, cand_id=cand_id, candidate=candidate, metrics=metrics,
+            score=score, split_scores=split_scores,
+        )
+        if decision.verdict is ReviewVerdict.RERUN:
+            # One bounded re-evaluation of this same candidate, then one more review.
+            _emit_review(tag=tag, step_num=step_num, cand_id=cand_id, score=score, decision=decision,
+                         review_round=0, scores=scores)
+            blocker = (
+                "candidate was already re-evaluated once" if cand_id in rerun_slots_used
+                else _rerun_blocker(handoff)
+            )
+            review_round = 1
+            if blocker is not None:
+                decision = ReviewDecision(ReviewVerdict.REJECT, "rerun_unavailable", blocker, decision.reviewer)
+            else:
+                rerun_slots_used.add(cand_id)
+                rerun = _rerun_evaluation(tag, step_num, candidate)
+                if rerun is None:
+                    decision = ReviewDecision(
+                        ReviewVerdict.REJECT, "rerun_unavailable", "dispatch admission refused the re-evaluation",
+                        decision.reviewer,
+                    )
+                elif rerun.status is not TargetEvalStatus.OK or rerun.score is None:
+                    detail = f"re-evaluation ended {rerun.status.value}: {' '.join(rerun.diagnostics)}"[:500]
+                    _emit("candidate_rerun", {
+                        "step": step_num, "slot_tag": tag, "policy_id": cand_id,
+                        "status": rerun.status.value, "scores": scores, "val_score": score, "detail": detail,
+                    })
+                    decision = ReviewDecision(ReviewVerdict.REJECT, "rerun_failed", detail, decision.reviewer)
+                else:
+                    scores.append(float(rerun.score))
+                    # Promotion uses the worse of the two scores under the pre-registered direction.
+                    score = max(scores) if minimize else min(scores)
+                    val_scores[cand_id] = score
+                    # Final selection reads these metrics: they carry the decided score too.
+                    if metrics.get("reward") == metrics.get(primary_sensor):
+                        metrics["reward"] = score
+                    metrics[primary_sensor] = score
+                    split_scores = {"evaluation": score}
+                    better = _is_better(score, champion_score)
+                    _emit("candidate_rerun", {
+                        "step": step_num, "slot_tag": tag, "policy_id": cand_id,
+                        "status": rerun.status.value, "scores": list(scores), "val_score": score,
+                    })
+                    if not better:
+                        decision = ReviewDecision(
+                            ReviewVerdict.REJECT, "rerun_below_incumbent",
+                            f"scores {scores} give {score:.6g}; incumbent {champion_score}", decision.reviewer,
+                        )
+                    else:
+                        decision = _review(
+                            tag=tag, step_num=step_num, cand_id=cand_id, candidate=candidate,
+                            metrics=metrics, score=score, split_scores=split_scores,
+                            review_round=1, rerun_scores=tuple(scores[1:]),
+                        )
+                        if decision.verdict is ReviewVerdict.RERUN:
+                            decision = ReviewDecision(
+                                ReviewVerdict.REJECT, "rerun_exhausted",
+                                f"critic asked for a second rerun: {decision.detail}"[:500], decision.reviewer,
+                            )
+        if not better and decision.verdict is ReviewVerdict.ACCEPT:
+            # The critic cannot promote a candidate whose sealed score does not beat the incumbent.
+            decision = ReviewDecision(
+                ReviewVerdict.REJECT, "train_only_gain",
+                f"public {split_scores['public']} beats incumbent {champion_score}; sealed {score} does not",
+                decision.reviewer,
+            )
+        if decision.verdict is not ReviewVerdict.ACCEPT:
+            # A candidate the critic did not accept can never become the champion later.
+            feasible_ids.discard(cand_id)
+            critic_withheld.add(cand_id)
+            _emit_review(tag=tag, step_num=step_num, cand_id=cand_id, score=score, decision=decision,
+                         review_round=review_round, scores=scores)
+            if handoff is not None:
+                # Verified but not promoted: the handoff keeps `verified` with the critic's reason.
+                emit_handoff(replace(handoff, state="verified", reason=decision.reason))
+            return False
+        if decision.reviewer is not None or review_round:
+            _emit_review(tag=tag, step_num=step_num, cand_id=cand_id, score=score, decision=decision,
+                         review_round=review_round, scores=scores)
+        critic_accepted.add(cand_id)
         champion_score = score
         champion_map = dict(candidate)
         champion_id = cand_id
@@ -1244,7 +1650,7 @@ def run_plan_autoresearch(
         step_num: int,
     ) -> AgentOutcome:
         nonlocal write_mask_refusals, disqualified_count, metric_calls
-        nonlocal saw_spend, saw_llm_spend, saw_sb_spend, unpriced_tokens, unmeasured_llm_slot
+        nonlocal saw_spend, saw_llm_spend, saw_sb_spend, unpriced_tokens, unmeasured_llm_slot, metered_spend_unknown
         nonlocal llm_micros, sb_micros, saw_tokens, tokens_acc, input_tokens_acc, cached_tokens_acc, output_tokens_acc
         nonlocal warm_forks_count, launch_failure, verification_reserve_seconds
 
@@ -1265,12 +1671,15 @@ def run_plan_autoresearch(
             metric_calls += 1
 
         slot_llm_cost = _resolve_slot_llm_cost(res, slot.model)
+        # This slot used the model but its charge is unknown (never counted as $0).
+        slot_unpriced = False
         if slot_llm_cost is not None:
             saw_llm_spend = True
             saw_spend = True
             llm_micros += int(round(slot_llm_cost * 1_000_000))
         elif (res.input_tokens or 0) + (res.output_tokens or 0) > 0:
             unpriced_tokens = True
+            slot_unpriced = True
         elif (
             not is_loopback
             and pre_disq is None
@@ -1278,6 +1687,9 @@ def run_plan_autoresearch(
             and res.status is not TargetEvalStatus.REJECTED
         ):
             unmeasured_llm_slot = True
+            slot_unpriced = True
+        if slot_unpriced and _metered_route(slot.model):
+            metered_spend_unknown = True
         if res.compute_cost_usd is not None:
             saw_sb_spend = True
             saw_spend = True
@@ -1288,25 +1700,11 @@ def run_plan_autoresearch(
             cached_tokens_acc += res.cached_tokens or 0
             output_tokens_acc += res.output_tokens or 0
             tokens_acc += (res.input_tokens or 0) + (res.output_tokens or 0)
-        mu = model_usage.setdefault(
-            slot.model,
-            {
-                "model": slot.model,
-                "calls": 0,
-                "input_tokens": 0,
-                "cached_tokens": 0,
-                "output_tokens": 0,
-                "total_tokens": 0,
-                "cost_usd": None,
-            },
+        mu = model_usage.setdefault(slot.model, _slot_wait.new_model_usage_row(slot.model))
+        _slot_wait.add_model_usage(
+            mu, calls=1, input_tokens=res.input_tokens, cached_tokens=res.cached_tokens,
+            output_tokens=res.output_tokens, cost_usd=slot_llm_cost, unpriced=slot_unpriced,
         )
-        mu["calls"] += 1
-        mu["input_tokens"] += res.input_tokens or 0
-        mu["cached_tokens"] += res.cached_tokens or 0
-        mu["output_tokens"] += res.output_tokens or 0
-        mu["total_tokens"] += (res.input_tokens or 0) + (res.output_tokens or 0)
-        if slot_llm_cost is not None:
-            mu["cost_usd"] = round(float(mu["cost_usd"] or 0.0) + float(slot_llm_cost), 6)
         raw_tps = res.metadata.get("output_tps_samples")
         tps_bucket: list[float] = mu.setdefault("_tps_samples", [])
         if isinstance(raw_tps, (list, tuple)):
@@ -1349,6 +1747,8 @@ def run_plan_autoresearch(
                 metrics=c_metrics, score=res.score, handoff=CandidateHandoff.parse(res.metadata.get("candidate_handoff")),
             )
 
+        # A re-evaluated candidate settles with the score its promotion decision used.
+        settled_score = val_scores.get(cand_id, res.score) if cand_id in rerun_slots_used else res.score
         raw_summary = res.metadata.get("hypothesis_summary")
         summary = (
             raw_summary.strip()
@@ -1371,7 +1771,7 @@ def run_plan_autoresearch(
         candidate_rows.append(
             {
                 "candidate_id": cand_id,
-                "score": res.score,
+                "score": settled_score,
                 "status": "disqualified" if not is_feasible else res.status.value,
                 "role": slot.role,
                 "slot_tag": slot.tag,
@@ -1392,7 +1792,7 @@ def run_plan_autoresearch(
             "step": step_num,
             "total_steps": plan.planned_waves,
             "slot_tag": slot.tag,
-            "val_score": res.score,
+            "val_score": settled_score,
             "promoted": promoted_now,
             "eval_status": "disqualified" if not is_feasible else res.status.value,
             "rollouts_completed": metric_calls,
@@ -1403,6 +1803,7 @@ def run_plan_autoresearch(
             "live_slots": _snapshot_live_slots(),
             "spent_micros": measured_spend_micros(),
             "model_usage": _public_model_usage(),
+            "routes": _slot_routes(slot.model),
         }
         if temper_snapshot_holder[0] is not None:
             settled_payload["temper"] = dict(temper_snapshot_holder[0])
@@ -1419,7 +1820,7 @@ def run_plan_autoresearch(
             tag=slot.tag,
             role=slot.role,
             model=slot.model,
-            score=res.score if is_feasible else None,
+            score=settled_score if is_feasible else None,
             wall_seconds=res.wall_seconds,
             cost_usd=slot_llm_cost,
             policy_code=res.artifact_code or next(iter(cand_map.values()), None),
@@ -1453,15 +1854,109 @@ def run_plan_autoresearch(
                 "step": step_num, "total_steps": plan.planned_waves, "slot_tag": slot.tag, "val_score": None,
                 "eval_status": "cancelled", "rollouts_completed": metric_calls, "live_slots": _snapshot_live_slots(),
                 "spent_micros": spent if (saw_spend or abandoned_spend.saw_spend) else None,
+                "routes": _slot_routes(slot.model),
             })
         stop_reason = _check_stop_reason() or _external_stop_reason()
         return stop_reason
 
+    if resume is not None:
+        if resume.seed_policy_id != seed_policy_id:
+            raise TemperCheckpointError(
+                "temper_checkpoint_mismatch", "Checkpoint seed differs from this run's seed",
+            )
+        candidates_by_id = {key: dict(value) for key, value in resume.candidates.items()}
+        metrics_by_id = {key: dict(value) for key, value in resume.metrics.items()}
+        val_scores = dict(resume.val_scores)
+        feasible_ids = set(resume.feasible_ids)
+        critic_accepted.update(resume.critic_accepted)
+        critic_withheld.update(resume.critic_withheld)
+        operator_guidance.extend(dict(entry) for entry in resume.operator_guidance)
+        champion_id = resume.champion_id
+        champion_score = resume.champion_score
+        champion_map = dict(candidates_by_id.get(champion_id, initial_map))
+        topo_state.outcomes = list(resume.outcomes)
+        topo_state.champion_score = float(champion_score) if champion_score is not None else 0.0
+        topo_state.champion_code = next(iter(champion_map.values()), None)
+        topo_state.champion_tag = resume.machine.champion_tag or "seed"
+        counters = resume.counters
+        metric_calls = counters.get("metric_calls", 0)
+        steps_completed = counters.get("steps_completed", 0)
+        llm_micros = counters.get("llm_micros", 0)
+        sb_micros = counters.get("sb_micros", 0)
+        input_tokens_acc = counters.get("input_tokens", 0)
+        cached_tokens_acc = counters.get("cached_tokens", 0)
+        output_tokens_acc = counters.get("output_tokens", 0)
+        tokens_acc = input_tokens_acc + output_tokens_acc
+        disqualified_count = counters.get("disqualified", 0)
+        write_mask_refusals = counters.get("write_mask_refusals", 0)
+        warm_forks_count = counters.get("warm_forks", 0)
+        saw_llm_spend = resume.flags.get("saw_llm_spend", False)
+        saw_sb_spend = resume.flags.get("saw_sb_spend", False)
+        saw_spend = saw_llm_spend or saw_sb_spend
+        saw_tokens = resume.flags.get("saw_tokens", False)
+        unpriced_tokens = resume.flags.get("unpriced_tokens", False)
+        unmeasured_llm_slot = resume.flags.get("unmeasured_llm_slot", False)
+        metered_spend_unknown = resume.flags.get("metered_spend_unknown", False)
+        # Per-model usage is cumulative across restarts: `inference:<provider>` budget meters
+        # read these rows, so a resumed run must not restart them at zero.
+        model_usage.update({key: dict(row) for key, row in resume.model_usage.items()})
+        # Swarm tags `r{turn}-w{lane}` name work directories and board entries: never reuse one.
+        # A lane in flight at the crash may have issued its tag after the last checkpoint, so
+        # its counter also covers every tag the events log saw, plus one for that lane.
+        restored_turns = {int(lane): int(turn) for lane, turn in resume.lane_turns.items()}
+        for lane, turn in lane_turns_seen(events_jsonl).items():
+            restored_turns[lane] = max(restored_turns.get(lane, 0), turn)
+        for lane in resume.machine.active_lanes:
+            restored_turns[lane.lane_id] = restored_turns.get(lane.lane_id, 0) + 1
+        if restored_turns:
+            topo_state.meta["lane_turns"] = restored_turns
+        _emit("run_resumed", {
+            "from": "temper_checkpoint", "machine_phase": resume.machine.phase.value,
+            "abandoned_lanes": [lane.lane_id for lane in resume.machine.active_lanes],
+            "settled": resume.machine.settled, "dispatched": resume.machine.dispatched,
+        })
+
+    def _write_temper_checkpoint() -> None:
+        write_checkpoint(resolved_out, TemperCheckpoint(
+            run_id=resolved_run_id, plan_digest=plan_digest(plan), machine=m_state,
+            seed_policy_id=seed_policy_id, seed_score=seed_score,
+            champion_id=champion_id, champion_score=champion_score,
+            candidates=candidates_by_id, metrics=metrics_by_id, val_scores=val_scores,
+            feasible_ids=tuple(sorted(feasible_ids)),
+            critic_accepted=tuple(sorted(critic_accepted)),
+            critic_withheld=tuple(sorted(critic_withheld)),
+            operator_guidance=tuple(operator_guidance), outcomes=tuple(topo_state.outcomes),
+            counters={
+                "metric_calls": metric_calls, "steps_completed": steps_completed,
+                "llm_micros": llm_micros, "sb_micros": sb_micros,
+                "input_tokens": input_tokens_acc, "cached_tokens": cached_tokens_acc,
+                "output_tokens": output_tokens_acc, "disqualified": disqualified_count,
+                "write_mask_refusals": write_mask_refusals, "warm_forks": warm_forks_count,
+            },
+            flags={
+                "saw_llm_spend": saw_llm_spend, "saw_sb_spend": saw_sb_spend,
+                "saw_tokens": saw_tokens, "unpriced_tokens": unpriced_tokens,
+                "unmeasured_llm_slot": unmeasured_llm_slot,
+                "metered_spend_unknown": metered_spend_unknown,
+            },
+            event_seq=event_seq,
+            preregistration_digest=preregistration.digest,
+            model_usage={
+                key: {k: v for k, v in row.items() if not k.startswith("_")}
+                for key, row in model_usage.items()
+            },
+            lane_turns=_checkpoint_lane_turns(topo_state.meta.get("lane_turns")),
+        ))
+
     if seed_abandoned:
         stop_reason = _check_stop_reason() or _external_stop_reason()
     elif topology.supports_continuous_pool:
-        # Temper state machine (`hillclimb.ar-swarm-runtime.v1`) driving the AGY continuous pool.
-        max_pool = max(1, min(plan.workers, plan.evaluations_concurrent_max))
+        # Temper state machine (`hillclimb.ar-swarm-runtime.v1`) driving the continuous pool:
+        # AR-SWARM (agy-inspired) with W lanes, AR-SINGLE with exactly one sequential lane.
+        max_pool = (
+            1 if topology.name == "single"
+            else max(1, min(plan.workers, plan.evaluations_concurrent_max))
+        )
         max_slots = planned_agents
         stagger_s = 0.0 if is_loopback else min(8.0, max(3.0, max_pool * 0.6))
         machine = SwarmRuntimeMachine()
@@ -1472,7 +1967,16 @@ def run_plan_autoresearch(
             nonlocal m_state, stop_reason
             decision = machine.transition(m_state, inp)
             m_state = decision.state
-            append_jsonl_record(transitions_jsonl, decision.receipt.to_dict())
+            # The input rides beside the receipt so the journal records what drove each step.
+            append_jsonl_record(transitions_jsonl, {
+                **decision.receipt.to_dict(),
+                "input": {
+                    "kind": inp.kind.value, "lane_id": inp.lane_id, "score": inp.score,
+                    "tag": inp.tag, "promoted": inp.promoted, "reason": inp.reason,
+                },
+            })
+            if inp.kind in {SwarmInputKind.SEED_SETTLED, SwarmInputKind.SLOT_SETTLED}:
+                _write_temper_checkpoint()
             temper_doc: dict[str, Any] = {
                 "phase": m_state.phase.value,
                 "seq": int(decision.receipt.seq),
@@ -1525,19 +2029,44 @@ def run_plan_autoresearch(
             })
             drain_notice_ms = requested_at_ms
 
-        _apply(SwarmInput(SwarmInputKind.BEGIN_SEED))
-        _wait_if_paused()
-        reason = _check_stop_reason()
-        if reason is not None:
-            if reason == WALL_DRAIN_REASON:
-                _announce_wall_drain()
-            _apply(SwarmInput(SwarmInputKind.REQUEST_STOP, reason=reason))
-            stop_reason = reason
-            initial_intents = ()
+        if resume is not None:
+            m_state = resume.machine
+            if m_state.phase in {SwarmPhase.COMPLETED, SwarmPhase.CANCELLED, SwarmPhase.FAILED}:
+                stop_reason = m_state.stop_reason
+                initial_intents = ()
+            else:
+                # Lanes in flight at the restart lost their work: settle them, then refill.
+                restored_intents: list[Any] = []
+                for lane in tuple(m_state.active_lanes):
+                    # The abandoned slot never produced work, yet its settle counts it as
+                    # settled: grow the slot budget by one just before it, so the refill
+                    # dispatches every planned slot (the pinned machine is unchanged). The
+                    # checkpoint written by that settle carries both, so a crash during this
+                    # loop never grows the budget twice for one lane.
+                    m_state = replace(m_state, max_slots=m_state.max_slots + 1)
+                    _emit("lane_abandoned_on_restart", {
+                        "lane_id": lane.lane_id, "step": lane.step_num,
+                        "slot_tags": list(unsettled_slot_tags(events_jsonl, step=lane.step_num)),
+                    })
+                    restored_intents.extend(_apply(SwarmInput(
+                        SwarmInputKind.SLOT_SETTLED, lane_id=lane.lane_id, score=None,
+                        tag=f"restart-abandoned-lane-{lane.lane_id}", promoted=False,
+                    )))
+                initial_intents = tuple(restored_intents)
         else:
-            initial_intents = _apply(
-                SwarmInput(SwarmInputKind.SEED_SETTLED, score=seed_score, tag="seed")
-            )
+            _apply(SwarmInput(SwarmInputKind.BEGIN_SEED))
+            _wait_if_paused()
+            reason = _check_stop_reason()
+            if reason is not None:
+                if reason == WALL_DRAIN_REASON:
+                    _announce_wall_drain()
+                _apply(SwarmInput(SwarmInputKind.REQUEST_STOP, reason=reason))
+                stop_reason = reason
+                initial_intents = ()
+            else:
+                initial_intents = _apply(
+                    SwarmInput(SwarmInputKind.SEED_SETTLED, score=seed_score, tag="seed")
+                )
         def _execute_dispatch_intents(
             pool: ThreadPoolExecutor, intents: tuple[Any, ...], *, stagger: bool = False
         ) -> None:
@@ -1654,6 +2183,7 @@ def run_plan_autoresearch(
             )
 
         pool = ThreadPoolExecutor(max_workers=max_pool)
+        consecutive_lane_failures = 0
         try:
             _execute_dispatch_intents(pool, initial_intents, stagger=True)
 
@@ -1665,7 +2195,7 @@ def run_plan_autoresearch(
                 if verifier_pool is None:
                     done = _slot_wait.wait_for_slots(in_flight, should_stop=_hard_stop)
                 else:
-                    if verification is None and (_wall_drain_due() or pause_event is None or not pause_event.is_set()):
+                    if verification is None and (_wall_drain_due() or not _pause_requested()):
                         with checkpoint_lock:
                             verifying = queued_checkpoints.pop(0) if queued_checkpoints else None
                         if verifying is not None:
@@ -1694,8 +2224,44 @@ def run_plan_autoresearch(
                     break
                 for fut in done:
                     lane_id, step_num = in_flight.pop(fut)
-                    in_flight_slots.pop(fut, None)
-                    slot, cand_map, res, pre_disq = fut.result()
+                    lane_slot = in_flight_slots.pop(fut, None)
+                    try:
+                        slot, cand_map, res, pre_disq = fut.result()
+                    except Exception as error:
+                        # One lane's crash settles that lane as failed; the other lanes continue.
+                        consecutive_lane_failures += 1
+                        failed_tag = lane_slot.tag if lane_slot is not None else f"lane-{lane_id}"
+                        _pop_live_slot(failed_tag)
+                        _emit("lane_failed", {
+                            "lane_id": lane_id, "tag": failed_tag, "step": step_num,
+                            "error_type": type(error).__name__, "error": str(error)[:500],
+                            "consecutive": consecutive_lane_failures,
+                        })
+                        if (
+                            consecutive_lane_failures >= LANE_FAILURE_STOP_THRESHOLD * max_pool
+                            and m_state.phase in {SwarmPhase.RUNNING, SwarmPhase.PAUSED}
+                        ):
+                            stop_reason = "lane_failures"
+                            _apply(SwarmInput(SwarmInputKind.REQUEST_STOP, reason=stop_reason))
+                        _execute_dispatch_intents(pool, _apply(SwarmInput(
+                            SwarmInputKind.SLOT_SETTLED, lane_id=lane_id, score=None,
+                            tag=failed_tag, promoted=False,
+                        )))
+                        continue
+                    consecutive_lane_failures = 0
+                    if res.metadata.get("wall_reserve_exhausted"):
+                        # Same disposition as the wave loop: no outcome, stop to keep the
+                        # verification reserve, and settle the lane so the machine stays conserved.
+                        reserve_exhausted = True
+                        _pop_live_slot(slot.tag)
+                        if m_state.phase in {SwarmPhase.RUNNING, SwarmPhase.PAUSED}:
+                            stop_reason = _check_stop_reason() or "verification_time_reserved"
+                            _apply(SwarmInput(SwarmInputKind.REQUEST_STOP, reason=stop_reason))
+                        _apply(SwarmInput(
+                            SwarmInputKind.SLOT_SETTLED, lane_id=lane_id, score=None,
+                            tag=slot.tag, promoted=False,
+                        ))
+                        continue
                     prev_champ = champion_score
                     outcome = _settle_slot_result(slot, cand_map, res, pre_disq, step_num)
                     if slot.tag in drain_outcomes:
@@ -1715,12 +2281,13 @@ def run_plan_autoresearch(
                     topo_state.outcomes.append(outcome)
                     topology.on_slot_complete(outcome, topo_state)
                     steps_completed = max(steps_completed, step_num)
+                    _apply_operator_replies(step_num)
 
-                    if pause_event is not None and pause_event.is_set() and m_state.phase is SwarmPhase.RUNNING:
+                    if _pause_requested() and m_state.phase is SwarmPhase.RUNNING:
                         _apply(SwarmInput(SwarmInputKind.REQUEST_PAUSE))
                     _wait_if_paused()
                     if (
-                        (pause_event is None or not pause_event.is_set())
+                        not _pause_requested()
                         and m_state.phase is SwarmPhase.PAUSED
                     ):
                         resumed_intents = _apply(SwarmInput(SwarmInputKind.REQUEST_RESUME))
@@ -1752,6 +2319,13 @@ def run_plan_autoresearch(
                         )
                     )
                     _execute_dispatch_intents(pool, next_intents)
+        except Exception as error:
+            # A fatal runtime error ends the machine in FAILED so the journal has a terminal receipt.
+            if m_state.phase not in {SwarmPhase.COMPLETED, SwarmPhase.CANCELLED, SwarmPhase.FAILED}:
+                _apply(SwarmInput(
+                    SwarmInputKind.RUNTIME_FAILED, reason=f"{type(error).__name__}: {error}"[:500],
+                ))
+            raise
         finally:
             _slot_wait.abandon_pool(pool)
             if verifier_pool is not None:
@@ -1771,6 +2345,7 @@ def run_plan_autoresearch(
                     "requested_at_ms": drain_notice_ms, "actor_outcomes": drain_outcomes,
                 })
     else:
+        wave_lane_failures = 0
         for wave_num in range(1, total_waves + 1):
             _wait_if_paused()
             reason = _check_stop_reason()
@@ -1795,8 +2370,20 @@ def run_plan_autoresearch(
                     if not done:
                         break
                     for fut in done:
-                        pending.pop(fut)
-                        slot, cand_map, res, pre_disq = fut.result()
+                        wave_slot = pending.pop(fut)
+                        try:
+                            slot, cand_map, res, pre_disq = fut.result()
+                        except Exception as error:
+                            # One lane's crash fails that lane; the wave's other lanes continue.
+                            wave_lane_failures += 1
+                            _pop_live_slot(wave_slot.tag)
+                            _emit("lane_failed", {
+                                "tag": wave_slot.tag, "step": wave_num,
+                                "error_type": type(error).__name__, "error": str(error)[:500],
+                                "consecutive": wave_lane_failures,
+                            })
+                            continue
+                        wave_lane_failures = 0
                         if res.metadata.get("wall_reserve_exhausted"):
                             reserve_exhausted = True
                             _pop_live_slot(slot.tag)
@@ -1813,6 +2400,9 @@ def run_plan_autoresearch(
             if reserve_exhausted:
                 stop_reason = _check_stop_reason() or "verification_time_reserved"
                 break
+            if wave_lane_failures >= LANE_FAILURE_STOP_THRESHOLD * max_pool:
+                stop_reason = "lane_failures"
+                break
             topology.on_step_complete(wave_num, wave_outcomes, topo_state)
             steps_completed = wave_num
             if _reached_target(champion_score):
@@ -1825,6 +2415,8 @@ def run_plan_autoresearch(
     # Multi-objective champion selection exclusively over feasible candidates (falling back to seed)
     obj_cfg = _to_legacy_objectives_cfg(plan)
     interim_champion_id = champion_id
+    # Final selection never promotes a candidate the critic did not review and accept.
+    feasible_ids.intersection_update(critic_accepted | {seed_policy_id})
     feasible_non_seed = [cid for cid in feasible_ids if cid != seed_policy_id]
     fell_back = False
     frontier: tuple[str, ...] = (champion_id,)
@@ -1957,6 +2549,9 @@ def run_plan_autoresearch(
     abandoned_spend.merge_model_usage(model_usage)
     partial = unavailable_u64(_slot_wait.ABANDONED_SPEND_REASON) if abandoned_spend.unmeasured else None
     spend_micros = measured_spend_micros()
+    if partial is None and metered_spend_unknown:
+        # A metered call's charge is unknown: the total is a lower bound, never a known amount.
+        partial = unavailable_u64(SPEND_UNKNOWN_REASON)
     spent_measured = partial or (
         known_u64(spend_micros or 0)
         if spend_micros is not None or is_loopback
@@ -1987,6 +2582,7 @@ def run_plan_autoresearch(
             "policy_id": champion_id,
             "val_score": champion_score,
             "reason": stop_reason,
+            **({"next_action": SPEND_UNKNOWN_NEXT_ACTION} if stop_reason == SPEND_UNKNOWN_REASON else {}),
         },
     )
     skills_read_ids: tuple[str, ...] = ()
@@ -2005,7 +2601,7 @@ def run_plan_autoresearch(
 
     receipt = RunReceipt(
         run_id=resolved_run_id,
-        status="cancelled" if stop_reason == "cancelled" else "completed",
+        status=_terminal_status(stop_reason),
         algorithm=plan.algorithm,
         topology=topology.name,
         topology_spec_id=topo_prov.spec_id,
@@ -2034,8 +2630,9 @@ def run_plan_autoresearch(
         skills_read=skills_read_ids,
         candidate_maps=candidates_by_id,
         index_spend=index_spend,
+        target_identity=target_identity,
     )
-    final_phase = "cancelled" if stop_reason == "cancelled" else "completed"
+    final_phase = _terminal_status(stop_reason)
     _write_live_visuals(final_phase)
     summary_doc: dict[str, Any] = {
         "run_id": resolved_run_id,
@@ -2050,16 +2647,22 @@ def run_plan_autoresearch(
         "cached_tokens": cached_tokens_acc if saw_tokens else None,
         "output_tokens": output_tokens_acc if saw_tokens else None,
         "total_tokens": tokens_acc if saw_tokens else None,
-        "combined_spend_usd": measured_spend_usd(),
+        # Unknown is never shown as a total: the priced part is reported as a lower bound.
+        "combined_spend_usd": None if metered_spend_unknown else measured_spend_usd(),
+        "priced_spend_lower_bound_usd": (llm_micros + sb_micros) / 1_000_000.0 if metered_spend_unknown else None,
         "spend_state": spent_measured.state,
         "spend_reason_code": spent_measured.reason_code,
         "model_usage": _public_model_usage(),
         "stop_reason": stop_reason,
         "cleanup_confirmed": cleanup_confirmed,
     }
+    if stop_reason == SPEND_UNKNOWN_REASON:
+        summary_doc["next_action"] = SPEND_UNKNOWN_NEXT_ACTION
     if index_spend is not None:
         # Kept apart from combined_spend_usd: Index charges settle on the Synth org, not the provider.
         summary_doc["index_spend"] = index_spend
+    if target_identity is not None:
+        summary_doc["target_identity"] = target_identity
     if latest_eval_progress[0] is not None:
         summary_doc["evaluation_progress"] = latest_eval_progress[0].to_payload()
     if temper_snapshot_holder[0] is not None:
@@ -2072,3 +2675,7 @@ def run_plan_autoresearch(
         json.dumps(receipt.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return receipt, tuple(collected_events)
+
+
+run_plan_autoresearch.__doc__ = _run_plan_autoresearch.__doc__
+run_plan_autoresearch.__wrapped__ = _run_plan_autoresearch  # type: ignore[attr-defined]

@@ -24,6 +24,7 @@ from .research_handoff import MAX_PORTABLE_BYTES, adopt_finding, export_finding
 from .store import SwarmsStore
 from .temper_boxes_store import TemperBoxStore
 from .wire import (
+    gateway_owner_authorized,
     SwarmsHttpError,
     build_event_page,
     build_run_event,
@@ -39,14 +40,17 @@ from .wire_views import build_run_snapshot_bundle
 __all__ = ["build_runs_router"]
 
 
-async def _read_json_object(request: Request, *, max_bytes: int | None = None) -> dict[str, Any]:
+async def _read_json_object(
+    request: Request, *, max_bytes: int | None = None,
+    too_large_code: str = "research_handoff_too_large",
+) -> dict[str, Any]:
     if max_bytes is None:
         raw = await request.body()
     else:
         raw = bytearray()
         async for chunk in request.stream():
             if len(raw) + len(chunk) > max_bytes:
-                raise SwarmsHttpError(413, code="research_handoff_too_large", title="Research handoff is too large")
+                raise SwarmsHttpError(413, code=too_large_code, title="Request body is too large")
             raw.extend(chunk)
     if not raw or not raw.strip():
         return {}
@@ -165,12 +169,10 @@ def build_runs_router(
     router = APIRouter()
 
     def require_research_owner(request: Request) -> None:
-        config = manager.config
-        if config.no_auth:
-            authorized = request.scope.get("client") is None
-        else:
-            authorized = owner_token_configured
-        if not authorized:
+        if not gateway_owner_authorized(
+            request, no_auth=manager.config.no_auth,
+            owner_token_configured=owner_token_configured,
+        ):
             raise SwarmsHttpError(
                 403, code="research_owner_required", title="Gateway owner access required",
                 detail="Use an authenticated gateway or the owner's private Unix socket",

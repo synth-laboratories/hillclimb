@@ -38,7 +38,17 @@ REX_PANEL_VIEWS: tuple[str, ...] = (
     "boxes",
     "stream",
     "lenses",
+    "dashboard",
 )
+
+
+def _validate_pane_target(view: str, run_id: str) -> None:
+    if view not in REX_PANEL_VIEWS or not isinstance(run_id, str):
+        raise ValueError("Invalid saved Rex view or run ID")
+    if view == "dashboard" and run_id:
+        raise ValueError("The operator dashboard is not bound to a run")
+    if view != "dashboard" and not run_id.strip():
+        raise ValueError("A Rex run view requires a run ID")
 
 
 def format_rex_pane_label(view: str, run_id: str, *, source_name: str | None = None) -> str:
@@ -70,8 +80,7 @@ class SavedRexPane:
     evidence_key: str | None = None
 
     def __post_init__(self) -> None:
-        if self.view not in REX_PANEL_VIEWS or not isinstance(self.run_id, str) or not self.run_id.strip():
-            raise ValueError("Invalid saved Rex view or run ID")
+        _validate_pane_target(self.view, self.run_id)
         if any(not isinstance(item, str) or not re.fullmatch(r"[a-f0-9]{64}", item)
                for item in (self.source_digest, self.server_digest)):
             raise ValueError("Invalid saved Rex source or server fingerprint")
@@ -202,6 +211,7 @@ class RexPanels:
         settings: RexPaneSettings | None = None, observer_socket: Path | None = None,
         restoring: bool = False, source_name: str | None = None, evidence_key: str | None = None,
     ) -> dict[str, Any]:
+        _validate_pane_target(view, run_id)
         fingerprint = rex_source_digest(source)
         key = (view, run_id, fingerprint, evidence_key or "")
         config = settings or RexPaneSettings()

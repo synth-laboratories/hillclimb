@@ -61,6 +61,9 @@ def should_route_plan_to_native_daemon(
     """Decide whether a `ResolvedRunPlan` should execute on the native Rust `hillclimb-daemon`."""
     if use_native_daemon is False:
         return False
+    if _launcher.pinned_temper_backend() is not None and plan.execution_mode is ExecutionMode.LIVE:
+        # Release AR is Temper-backed: live runs execute only on the pinned Temper machine.
+        return False
     if target is not None or evaluate is not None or proposer is not None:
         return False
     if use_native_daemon is True:
@@ -91,6 +94,7 @@ def run_plan_via_native_daemon(
     stop_event: Optional[threading.Event] = None,
     pause_event: Optional[threading.Event] = None,
     daemon_bin: Optional[str] = None,
+    project_id: UUID | None = None,
 ) -> tuple[RunReceipt, tuple[dict[str, object], ...]]:
     """Compile `plan` to a native Rust `hillclimb-daemon` AR campaign and stream SSE until terminal."""
     resolved_daemon = daemon_bin or _launcher.default_daemon()
@@ -113,6 +117,26 @@ def run_plan_via_native_daemon(
     is_tmp_sock = sock.parent != resolved_out and sock.name.startswith("hc-")
 
     payload = _cfg_toml.compile_plan_to_daemon_campaign(plan, run_id=camp_uuid)
+    quota_watch = None
+    watch_codex_quota = False
+    if project_id is not None:
+        from ..operator_glyph import operator_root
+        from ..operator_projects import bind_run
+        from ..operator_spend import CodexQuotaWatch, SpendReceiptSink, compile_spend_policy
+
+        bind_run(
+            project_id,
+            run_id=camp_uuid,
+            algorithm=str(payload["algorithm_id"]),
+            directory=resolved_out,
+        )
+        payload["project_id"] = str(project_id)
+        spend_policy = compile_spend_policy(operator_root(), project_id)
+        payload["spend_policy"] = spend_policy
+        watch_codex_quota = plan.execution_mode is ExecutionMode.LIVE and any(
+            rule["meter"] in {"subscription:codex:primary", "subscription:codex:secondary"}
+            for rule in spend_policy["rules"]
+        )
     if payload.get("runtime") == "synthetic" and plan.execution_mode is not ExecutionMode.LIVE:
         camp = Campaign._start_daemon(
             payload,
@@ -130,6 +154,16 @@ def run_plan_via_native_daemon(
             tick_millis=2,
         )
 
+    reporter = None
+    if project_id is not None:
+        from ..operator_report_runtime import NativeReportDispatch
+
+        reporter = NativeReportDispatch(
+            project_id=project_id,
+            run_id=camp_uuid,
+            live=plan.execution_mode is ExecutionMode.LIVE,
+        )
+    next_report_tick = 0.0
     t0 = time.monotonic()
     deadline = t0 + max(30.0, float(plan.wall_time_seconds_max) + 15.0)
     collected: list[dict[str, object]] = []
@@ -152,6 +186,9 @@ def run_plan_via_native_daemon(
             on_event(item)
 
     try:
+        if watch_codex_quota and project_id is not None:
+            quota_watch = CodexQuotaWatch(SpendReceiptSink(project_id, camp_uuid), resolved_out)
+            quota_watch.tick(time.monotonic())
         with Client(camp.run, timeout=10.0) as client:
             status = dict(client.status())
             if isinstance(status.get("pid"), int) and status["pid"] > 0:
@@ -184,6 +221,12 @@ def run_plan_via_native_daemon(
                         (after_seq,),
                     ):
                         _record_env(int(row["seq"]), json.loads(str(row["envelope_json"])))
+                report_tick = time.monotonic()
+                if quota_watch is not None and not ending:
+                    quota_watch.tick(report_tick)
+                if reporter is not None and (ending or report_tick >= next_report_tick):
+                    reporter.tick(status, client)
+                    next_report_tick = report_tick + 1.0
                 if status.get("daemon_error") is not None:
                     raise HillclimbError(f"native AR daemon failed: {status['daemon_error']}")
                 if status.get("status") in _sdk_common._TERMINAL_STATUSES:
@@ -198,6 +241,8 @@ def run_plan_via_native_daemon(
         if event_stream is not None:
             event_stream.close()
         _stop_daemon_pid(daemon_pid, fast=bool(stop_event and stop_event.is_set()))
+        if quota_watch is not None:
+            quota_watch.close()
         if is_tmp_sock and sock.exists():
             try:
                 sock.unlink()

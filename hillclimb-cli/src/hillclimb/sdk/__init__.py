@@ -28,17 +28,21 @@ from .inprocess import (
 from .loopback import _LoopbackCallbackTarget, _LoopbackProposerServer
 from .optimize import optimize
 from .receipt import RUN_RECEIPT_SCHEMA_V2, RunReceipt
+from .harbor import HarborCatalog, HarborTaskIdentity, harbor_catalog
 from .targets import ContainerTarget, HarborTarget, OnlineClient
 
 __all__ = [
     "Campaign",
     "ContainerRolloutError",
     "ContainerTarget",
+    "HarborCatalog",
     "HarborTarget",
+    "HarborTaskIdentity",
     "OnlineClient",
     "OptimizationResult",
     "RUN_RECEIPT_SCHEMA_V2",
     "RunReceipt",
+    "harbor_catalog",
     "optimize",
     "start",
 ]

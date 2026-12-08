@@ -66,6 +66,12 @@ class RequestRefusalError(HillclimbError, ValueError):
         self.violations = items
         self.status_code = int(status_code)
 
+    @property
+    def next_action(self) -> str:
+        from ..typed_errors import request_refusal_next_action
+
+        return request_refusal_next_action(self)
+
     @classmethod
     def from_violations(
         cls,

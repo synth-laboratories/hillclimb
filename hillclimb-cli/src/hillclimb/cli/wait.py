@@ -33,6 +33,12 @@ def wait_for_run(arguments: argparse.Namespace) -> int:
                                  timeout=min(remaining, READ_TIMEOUT_SECONDS)) as client:
                 status = client.status()
         except HillclimbError:
+            if deadline is not None and deadline - time.monotonic() <= 0:
+                # The status call ran out the caller's --timeout: that is a wait timeout,
+                # not evidence that the daemon is unavailable.
+                _result({"schema_version": schema, "run_id": run_id, "error": {
+                    "code": "wait_timeout", "next_action": "Repeat wait to check this run."}})
+                return 75
             # Craftax exits at settlement. Its final checkpoint can outlive the socket.
             run = Run.locate(arguments.run_id, arguments.directory)
             remaining = READ_TIMEOUT_SECONDS if deadline is None else deadline - time.monotonic()

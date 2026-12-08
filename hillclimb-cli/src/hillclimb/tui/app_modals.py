@@ -9,6 +9,7 @@ from typing import Any
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import ConditionalContainer, DynamicContainer, HSplit, Window
+from prompt_toolkit.layout.layout import walk
 from prompt_toolkit.widgets import Button, CheckboxList, Dialog, Label, RadioList
 
 from ..client import HillclimbError
@@ -384,15 +385,61 @@ def build_pi_modals(ctx: TuiSessionContext) -> PiModalWidgets:
             ctx.approval_popup.refocus()
         ctx.request_repaint()
 
-    def mount_run_controls(dialog: Dialog, focus: Any) -> None:
+    def mount_run_controls(dialog: Dialog, focus: Any, buttons: tuple[Button, ...]) -> None:
         dialog_keys = KeyBindings()
+        mounted = HSplit([dialog], key_bindings=dialog_keys, modal=True)
+        button_ring = [button.window for button in buttons]
+
+        def move_focus(ring: list[Window], step: int, *, wrap: bool) -> None:
+            layout = ctx.app.layout
+            current = layout.current_window
+            if current not in ring:
+                layout.focus(ring[0])
+                return
+            index = ring.index(current) + step
+            if wrap or 0 <= index < len(ring):
+                layout.focus(ring[index % len(ring)])
+
+        # Keys queued behind F7 (typeahead, a slow host) can arrive before the dialog is painted.
+        # prompt_toolkit learns parent links and visible windows only when it paints, so those keys
+        # would skip this modal's bindings (the app-level Tab then moves focus out of the dialog)
+        # and Dialog's own Tab and arrows would step through the previous frame's windows. Link
+        # the parents at mount (below) and step through the mounted dialog's own focus ring.
+        def dialog_ring() -> list[Window]:
+            return [
+                window for window in walk(mounted, skip_hidden=True)
+                if isinstance(window, Window) and window.content.is_focusable()
+            ]
+
+        on_button = Condition(lambda: ctx.app.layout.current_window in button_ring)
 
         @dialog_keys.add("escape", eager=True)
         def dismiss(event: Any) -> None:
             del event
             close_run_controls()
 
-        ctx.run_controls_dialog = HSplit([dialog], key_bindings=dialog_keys, modal=True)
+        @dialog_keys.add("tab", eager=True)
+        def focus_next_control(event: Any) -> None:
+            del event
+            move_focus(dialog_ring(), 1, wrap=True)
+
+        @dialog_keys.add("s-tab", eager=True)
+        def focus_previous_control(event: Any) -> None:
+            del event
+            move_focus(dialog_ring(), -1, wrap=True)
+
+        @dialog_keys.add("right", filter=on_button, eager=True)
+        def focus_next_button(event: Any) -> None:
+            del event
+            move_focus(button_ring, 1, wrap=False)
+
+        @dialog_keys.add("left", filter=on_button, eager=True)
+        def focus_previous_button(event: Any) -> None:
+            del event
+            move_focus(button_ring, -1, wrap=False)
+
+        ctx.run_controls_dialog = mounted
+        ctx.app.layout.update_parents_relations()
         ctx.app.layout.focus(focus)
         ctx.request_repaint()
 
@@ -471,31 +518,35 @@ def build_pi_modals(ctx: TuiSessionContext) -> PiModalWidgets:
                 return
 
             def back_to_runs() -> None:
-                mount_run_controls(dialog, picker)
+                mount_run_controls(dialog, picker, control_buttons)
 
-            back = Button("Back", handler=back_to_runs)
+            confirm_buttons = (
+                Button("Back", handler=back_to_runs),
+                Button("Confirm cancel", handler=submit_selected),
+            )
             confirm = Dialog(
                 title=f"Cancel {len(runs)} run{'s' if len(runs) != 1 else ''}?",
                 body=Label("\n".join(run.run_reference for run in runs)),
-                buttons=[back, Button("Confirm cancel", handler=submit_selected)],
+                buttons=list(confirm_buttons),
                 with_background=True,
                 modal=False,
             )
-            mount_run_controls(confirm, back)
+            mount_run_controls(confirm, confirm_buttons[0], confirm_buttons)
 
+        control_buttons = (
+            Button("Pause", handler=lambda: submit_run_controls("pause")),
+            Button("Resume", handler=lambda: submit_run_controls("resume")),
+            Button("Cancel runs", handler=lambda: submit_run_controls("cancel")),
+            Button("Close", handler=close_run_controls),
+        )
         dialog = Dialog(
             title="Run controls",
             body=HSplit([picker, feedback]),
-            buttons=[
-                Button("Pause", handler=lambda: submit_run_controls("pause")),
-                Button("Resume", handler=lambda: submit_run_controls("resume")),
-                Button("Cancel runs", handler=lambda: submit_run_controls("cancel")),
-                Button("Close", handler=close_run_controls),
-            ],
+            buttons=list(control_buttons),
             with_background=True,
             modal=False,
         )
-        mount_run_controls(dialog, picker)
+        mount_run_controls(dialog, picker, control_buttons)
 
     run_controls = ConditionalContainer(
         DynamicContainer(lambda: ctx.run_controls_dialog or empty_model_picker),

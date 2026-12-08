@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from . import autoresearch, compat, online
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from . import autoresearch, compat, online
 from .client import Client, Command, Event, HillclimbError, Run, launch
 from .diagnostics_log import ensure_hillclimb_null_handler
 from .config_toml import (
@@ -65,13 +69,16 @@ from .request import (
 from .sdk import (
     Campaign,
     ContainerTarget,
+    HarborCatalog,
     HarborTarget,
     OnlineClient,
     OptimizationResult,
     RunReceipt,
+    harbor_catalog,
     optimize,
     start,
 )
+from .target_identity import TargetPins
 
 __all__ = [
     "Affordances",
@@ -93,6 +100,7 @@ __all__ = [
     "ExecutionOverride",
     "FormatConstraints",
     "Guidance",
+    "HarborCatalog",
     "HarborTarget",
     "HillclimbError",
     "IsolationFloor",
@@ -127,6 +135,7 @@ __all__ = [
     "SkillAffordances",
     "SkillBundle",
     "SkillNamespace",
+    "TargetPins",
     "TargetSpec",
     "ToolAffordances",
     "Tradeoffs",
@@ -136,6 +145,7 @@ __all__ = [
     "WriteMaskViolation",
     "autoresearch",
     "compat",
+    "harbor_catalog",
     "launch",
     "load_run_request",
     "online",
@@ -148,5 +158,22 @@ __all__ = [
     "run_request_to_dict",
     "start",
 ]
+
+# Heavy subpackages load on first attribute access (PEP 562), so `import hillclimb` and every CLI
+# process start do not pay for the autoresearch/MCP stack they rarely use.
+_LAZY_SUBMODULES = frozenset({"autoresearch", "compat", "online"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_SUBMODULES:
+        module = importlib.import_module(f".{name}", __name__)
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _LAZY_SUBMODULES)
+
 
 ensure_hillclimb_null_handler()

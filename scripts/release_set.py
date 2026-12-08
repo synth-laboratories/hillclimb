@@ -24,6 +24,40 @@ BUILDER = "synth-laboratories/hillclimb-beta"
 DAEMON = "hillclimb/native/hillclimb-daemon"
 HELPER = "hillclimb/native/hillclimb-self-trial-mcp"
 MIB = 1024**2
+DAEMON_MAX_MIB = 64
+MEMBER_MAX_MIB = 32
+NATIVE_ALGORITHM_PROFILES: dict[
+    tuple[int, int], tuple[tuple[str, ...], dict[str, str] | None]
+] = {
+    (0, 2): (("gepa",), None),
+    (0, 3): (
+        ("gepa", "autoresearch", "autoresearch-swarms"),
+        {
+            "gepa": "supported",
+            "autoresearch": "experimental",
+            "autoresearch-swarms": "experimental",
+        },
+    ),
+}
+
+
+def expected_native_profile(
+    version: str,
+) -> tuple[list[str], dict[str, str] | None]:
+    """Return expected native (algorithms, algorithmStatus) for a release version."""
+    parts = version.split(".dev", 1)[0].split(".")
+    require(
+        len(parts) == 3 and all(p.isdigit() for p in parts),
+        f"invalid release version: {version!r}",
+    )
+    series = (int(parts[0]), int(parts[1]))
+    profile = NATIVE_ALGORITHM_PROFILES.get(series)
+    require(
+        profile is not None,
+        f"no native algorithm profile configured for version {version!r}",
+    )
+    algorithms, status = profile
+    return list(algorithms), dict(status) if status is not None else None
 
 
 def require(ok, message):
@@ -78,9 +112,10 @@ def verify_wheel(path, version, platform, source):
                 and not e.flag_bits & 1,
                 "unsafe wheel member",
             )
+            limit = (DAEMON_MAX_MIB if e.filename == DAEMON else MEMBER_MAX_MIB) * MIB
             require(
-                e.file_size <= (40 if e.filename == DAEMON else 32) * MIB,
-                "wheel member exceeds bound",
+                e.file_size <= limit,
+                f"wheel member exceeds bound: {e.filename} ({e.file_size} > {limit})",
             )
         di = f"synth_hillclimb-{version}.dist-info/"
         meta = BytesParser().parsebytes(archive.read(di + "METADATA"))
@@ -111,13 +146,18 @@ def verify_wheel(path, version, platform, source):
                 expected == "sha256=" + encoded and size == str(len(member_data)),
                 "RECORD digest mismatch",
             )
+        expected_algorithms, expected_status = expected_native_profile(version)
         m = json.loads(archive.read("hillclimb/native/manifest.json"))
         native = sha(archive.read(DAEMON))
         helper = sha(archive.read(HELPER))
         require(
             m["version"] == version
             and m["channel"] == "release"
-            and m["algorithms"] == ["gepa"]
+            and m["algorithms"] == expected_algorithms
+            and (
+                expected_status is None
+                or m.get("algorithmStatus") == expected_status
+            )
             and m["platform"] == platform
             and m["sourceDirty"] is False
             and m["sourceCommit"] == source["commit"]
@@ -173,7 +213,14 @@ def verify_destination(assets, qualification, commit):
                 for n in archive.namelist()
                 if n.startswith("hillclimb/") and not n.startswith("hillclimb/native/")
             }
-            require(members == set(tree), "public package file list mismatch")
+            if members != set(tree):
+                missing_in_tree = sorted(members - set(tree))
+                extra_in_tree = sorted(set(tree) - members)
+                raise ValueError(
+                    "public package file list mismatch: "
+                    f"missing_in_tree={missing_in_tree[:5]} ({len(missing_in_tree)}), "
+                    f"extra_in_tree={extra_in_tree[:5]} ({len(extra_in_tree)})"
+                )
             for n in members:
                 data = archive.read(n)
                 h = hashlib.sha1(

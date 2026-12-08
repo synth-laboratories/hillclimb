@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 import tempfile
 import time
@@ -17,7 +16,14 @@ from typing import Optional
 from uuid import UUID, uuid4
 
 from .. import bench, inference, launcher
-from ..client import READ_TIMEOUT_SECONDS, Client, Command, HillclimbError, Json, Run, launch as _default_launch
+from ..client import (
+    Client,
+    Command,
+    HillclimbError,
+    Json,
+    Run,
+    launch as _default_launch,
+)
 from ..config_toml import (
     OptimizerConfigError,
     compile_optimizer_toml_to_campaign,
@@ -36,11 +42,12 @@ from ..logs import (
     open_run_client,
     stream_logs,
 )
-from ..mcp_server import collect_capabilities, serve_stdio
 from ..request import RUN_REQUEST_SCHEMA_V2
 from ..skill_template import init_project, install_skill
+from ..target_admission import require_container_target_capabilities
 from .auth_commands import execute_auth
 from .interaction import InputRequired, _is_json, _is_plain, can_prompt
+from .cancel import _cancel, _offline_status
 from .follow import _attach, _follow, _result
 from .v2_commands import (
     execute_limits_command,
@@ -84,6 +91,33 @@ def _read_intervention(path: Optional[Path]) -> Optional[Json]:
         except (OSError, tomllib.TOMLDecodeError) as error:
             raise PreflightError(f"Invalid guidance TOML {guidance_path}: {error}") from error
     return arm
+
+
+def _experimental_opt_in(arguments: argparse.Namespace, contents: Optional[Mapping]) -> bool:
+    """The user's explicit opt-in: `--experimental`, or `experimental = true` in an AR request."""
+    if getattr(arguments, "experimental", False):
+        return True
+    if contents is None:
+        return False
+    from ..autoresearch.request import is_autoresearch_config_mapping, requested_autoresearch_admission
+
+    if is_autoresearch_config_mapping(contents):
+        return requested_autoresearch_admission(contents)[1]
+    # A daemon-format CampaignConfig carries the opt-in as its own top-level field.
+    return contents.get("experimental") is True
+
+
+def _admit_preloaded_launch(arguments: argparse.Namespace, preloaded: Mapping) -> None:
+    from ..autoresearch.request import is_autoresearch_config_mapping, requested_autoresearch_admission
+
+    if is_autoresearch_config_mapping(preloaded):
+        algorithm, _ = requested_autoresearch_admission(preloaded)
+    else:
+        algorithm = preloaded.get("algorithm_id")
+    if isinstance(algorithm, str):
+        launcher.require_shipped_algorithm(
+            algorithm, experimental=_experimental_opt_in(arguments, preloaded)
+        )
 
 
 def _read_campaign_config(path: Path) -> dict:
@@ -164,6 +198,9 @@ def _discover_single_run() -> UUID:
 def _select_start(arguments: argparse.Namespace) -> bool:
     algorithm = launcher.canonical_algorithm(arguments.algorithm) if arguments.algorithm else None
     config = arguments.config or arguments.config_file
+    if algorithm is not None and config is None:
+        # No request document can carry the opt-in, so only the flag admits it.
+        launcher.require_shipped_algorithm(algorithm, experimental=_experimental_opt_in(arguments, None))
     contents = None
     target = None
     if config is None:
@@ -185,7 +222,9 @@ def _select_start(arguments: argparse.Namespace) -> bool:
                 return False
             target, algorithm, contents = selection
     if target is not None:
-        launcher.require_shipped_algorithm(target.algorithm)
+        launcher.require_shipped_algorithm(
+            target.algorithm, experimental=_experimental_opt_in(arguments, None)
+        )
         if algorithm and target.algorithm != algorithm:
             raise PreflightError(f"Container algorithm is {target.algorithm!r}, expected {algorithm!r}")
         if target.id == "craftax-rs-gepa" and target.entrypoint is not None:
@@ -224,7 +263,9 @@ def _select_start(arguments: argparse.Namespace) -> bool:
             return True
         configured = contents.get("algorithm_id")
         if isinstance(configured, str):
-            launcher.require_shipped_algorithm(configured)
+            launcher.require_shipped_algorithm(
+                configured, experimental=_experimental_opt_in(arguments, contents)
+            )
         if not isinstance(configured, str) or configured not in launcher.ALGORITHM_CHOICES:
             expected = ", ".join(launcher.ALGORITHM_CHOICES)
             raise PreflightError(
@@ -306,6 +347,8 @@ def _execute(arguments: argparse.Namespace) -> int:
         ]})
         return int(ExitCode.COMPLETED)
     if operation == "capabilities":
+        from ..mcp_server import collect_capabilities
+
         payload = collect_capabilities(
             daemon=arguments.daemon,
             url=arguments.url,
@@ -350,6 +393,8 @@ def _execute(arguments: argparse.Namespace) -> int:
             return int(ExitCode.COMPLETED)
         raise PreflightError(f"Unsupported skill action {arguments.skill_action!r}")
     if operation == "mcp":
+        from ..mcp_server import serve_stdio
+
         serve_stdio(
             daemon=arguments.daemon,
             url=arguments.url,
@@ -358,6 +403,9 @@ def _execute(arguments: argparse.Namespace) -> int:
             run_id=arguments.run_id,
             directory=arguments.directory,
             agent_slot=getattr(arguments, "agent_slot", None),
+            operator_stream=getattr(arguments, "glyph_stream", None),
+            enable_operator_tools=getattr(arguments, "operator_tools", False),
+            enable_operator_writes=getattr(arguments, "operator_write", False),
         )
         return int(ExitCode.COMPLETED)
     if operation == "serve":
@@ -570,10 +618,23 @@ def _execute(arguments: argparse.Namespace) -> int:
         if preloaded is None and config is not None and config.is_file():
             preloaded = _read_campaign_config(config)
         if isinstance(preloaded, Mapping):
-            configured_algorithm = preloaded.get("algorithm_id")
-            if isinstance(configured_algorithm, str):
-                launcher.require_shipped_algorithm(configured_algorithm)
+            _admit_preloaded_launch(arguments, preloaded)
             require_live_campaign(preloaded)
+        if (
+            operation == "run"
+            and getattr(arguments, "project", None) is not None
+            and isinstance(preloaded, Mapping)
+            and preloaded.get("algorithm_id") in ("autoresearch", "autoresearch-swarms")
+            and isinstance(preloaded.get("runtime"), Mapping)
+            and "craftax" in preloaded["runtime"]
+        ):
+            if launcher.pinned_temper_backend() is not None:
+                raise launcher.TemperBackendRequired(str(preloaded["algorithm_id"]))
+            from .native_project_run import run_native_project_campaign
+
+            return run_native_project_campaign(
+                arguments, preloaded, run, launch_fn, json_mode=json_mode, plain_mode=plain_mode,
+            )
         if operation == "run":
             from ..autoresearch.request import is_autoresearch_algorithm, is_autoresearch_config_mapping
             from ..autoresearch.surface_bridge import run_autoresearch_cli
@@ -600,8 +661,13 @@ def _execute(arguments: argparse.Namespace) -> int:
                     output_dir=arguments.directory,
                     run_id=str(run_id),
                     json_mode=json_mode,
+                    project_id=getattr(arguments, "project", None),
                 )
                 return int(ExitCode.COMPLETED)
+        if getattr(arguments, "project", None) is not None:
+            from ..operator_glyph import OperatorError
+
+            raise OperatorError("project_ar_only", "--project is available for AR-SINGLE and AR-SWARM.")
         with ExitStack() as files:
             campaign = getattr(arguments, "config_contents", None)
             canonical_algo = (
@@ -610,7 +676,9 @@ def _execute(arguments: argparse.Namespace) -> int:
                 else None
             )
             seed_arg = arguments.seed
-            if campaign is not None or (config and config.suffix == ".toml"):
+            # Every file config is stamped with this run id, exactly as `--container` is; the
+            # daemon requires the field and a JSON CampaignConfig may omit it.
+            if campaign is not None or (config is not None and config.is_file()):
                 run.directory.parent.mkdir(parents=True, exist_ok=True)
                 temporary = files.enter_context(
                     tempfile.NamedTemporaryFile(mode="w+", dir=run.directory.parent)
@@ -638,6 +706,10 @@ def _execute(arguments: argparse.Namespace) -> int:
                 if isinstance(campaign.get("runtime"), dict) and "craftax" in campaign["runtime"]:
                     arguments.daemon = launcher.craftax_daemon(arguments.daemon, launcher.local_source())
                 campaign["run_id"] = str(run_id)
+                if _experimental_opt_in(arguments, campaign):
+                    # The daemon applies its own release gate; carry the admitted opt-in to it.
+                    campaign["experimental"] = True
+                require_container_target_capabilities(campaign)
                 temporary.write(json.dumps(campaign))
                 temporary.flush()
                 config = Path(temporary.name)
@@ -652,6 +724,7 @@ def _execute(arguments: argparse.Namespace) -> int:
                     seed=seed_arg,
                     config=config,
                     tick_millis=arguments.tick_millis,
+                    **({"experimental": True} if _experimental_opt_in(arguments, None) else {}),
                 )
             )
         if not arguments.detach:
@@ -691,19 +764,11 @@ def _execute(arguments: argparse.Namespace) -> int:
     if operation == "status" and (arguments.offline or getattr(arguments, "immutable_backup", False)):
         if run is None:
             raise PreflightError("`hillclimb status --offline` requires a run_id")
-        receipt = subprocess.run(
-            [
-                arguments.daemon,
-                "status",
-                "--directory",
-                str(run.directory),
-                "--run-id",
-                str(run.run_id),
-                *(["--immutable-backup"] if getattr(arguments, "immutable_backup", False) else []),
-            ],
-            check=True, capture_output=True, timeout=READ_TIMEOUT_SECONDS,
+        _status_result(
+            _offline_status(arguments.daemon, run, getattr(arguments, "immutable_backup", False)),
+            run_id,
+            arguments,
         )
-        _status_result(json.loads(receipt.stdout), run_id, arguments)
         return int(ExitCode.COMPLETED)
     if operation == "limits":
         return execute_limits_command(
@@ -820,6 +885,9 @@ def _execute(arguments: argparse.Namespace) -> int:
                     at_seq=at_seq,
                 )
             )
+        elif operation == "cancel":
+            assert run_id is not None
+            _cancel(client, run, run_id, arguments)
         else:
             command = Command(operation.replace("-", "_"))
             _result(

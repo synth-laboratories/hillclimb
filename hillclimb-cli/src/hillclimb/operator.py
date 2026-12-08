@@ -19,7 +19,33 @@ import zstandard
 from .client import Client, Command, HillclimbError, Run
 from .visuals import _replace, validate_view, view_lock
 
-__all__ = ["Operator", "Inspector"]
+__all__ = ["Operator", "Inspector", "approved_operator_hosts", "require_approved_operator_host"]
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def approved_operator_hosts() -> frozenset[str]:
+    """Hosts of the approved metered fleet routes an operator profile may call directly."""
+    from .provider_auth import PROVIDERS
+    from .provider_policy import FLEET_ROUTE_KEYS, is_subscription
+
+    return frozenset(
+        urlsplit(PROVIDERS[key].default_base_url).hostname or ""
+        for key in FLEET_ROUTE_KEYS
+        if key in PROVIDERS and not is_subscription(key)
+    ) - {""}
+
+
+def require_approved_operator_host(host: str) -> None:
+    """Refuse an operator chat endpoint outside the approved fleet (`provider_not_approved`).
+
+    Loopback is allowed: it is the caller's own Responses-compatible proxy.
+    """
+    from .provider_policy import ProviderNotApproved
+
+    if host in _LOOPBACK_HOSTS or host in approved_operator_hosts():
+        return
+    raise ProviderNotApproved(host, site="operator chat endpoint")
 
 MAX_TRACE_BYTES = 512 * 1024
 
@@ -194,6 +220,7 @@ class Operator:
             raise HillclimbError(
                 "Operator profile requires a Responses endpoint over HTTPS or loopback HTTP"
             )
+        require_approved_operator_host(endpoint.hostname or "")
         api_key_env = str(profile.get("api_key_env", "") or "").strip()
         token = os.environ.get(api_key_env, "").strip() if api_key_env else ""
         if not token and api_key_env:

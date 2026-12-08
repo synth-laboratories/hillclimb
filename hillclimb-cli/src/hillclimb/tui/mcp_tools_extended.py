@@ -55,8 +55,10 @@ __all__ = [
     "RunComparisonRow",
     "compare_run_observations",
     "format_algorithms_table",
+    "is_failure_node",
     "list_algorithms_catalog",
     "list_run_outputs",
+    "primary_metric_meta",
     "read_run_output_paginated",
     "read_run_research_log",
 ]
@@ -223,7 +225,8 @@ def _primary_metric_meta(obs: RunObservation) -> tuple[str, bool]:
     return "reward", False
 
 
-def _is_failure_node(node: Any) -> bool:
+def is_failure_node(node: Any) -> bool:
+    """True when a research-log node records a failed, invalid, or dead-end evaluation."""
     kind_low = str(node.kind or "").strip().lower()
     status_low = str(node.status or "").strip().lower()
     title_low = str(node.title or "").strip().lower()
@@ -236,6 +239,10 @@ def _is_failure_node(node: Any) -> bool:
     return not status_low and any(
         tok in title_low for tok in ("disqualified", "checks_failed", "crashed", "timed_out")
     )
+
+
+_is_failure_node = is_failure_node
+primary_metric_meta = _primary_metric_meta
 
 
 def _build_local_entry(

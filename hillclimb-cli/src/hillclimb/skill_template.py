@@ -65,10 +65,24 @@ class SkillInstallResult:
         }
 
 
+# Starters run as generated: the proposer is the ChatGPT subscription (Codex sign-in) on the
+# planner catalog's cheapest fast OpenAI model, read from the catalog, not hard-coded. The
+# `chatgpt/` model prefix selects the provider; an explicit `provider = "chatgpt"` would
+# become a constraints.routing filter that no catalog entry satisfies.
+def _starter_proposer_model() -> str:
+    from .request.planner_model_catalog import DEFAULT_MODEL_CATALOG
+
+    fast = [c for c in DEFAULT_MODEL_CATALOG if c.provider == "openai" and c.tier == "fast"]
+    return min(fast, key=lambda c: c.relative_cost).model_id.split("/", 1)[1]
+
+
 _PYTHON_TOML = """schema_version = "hillclimb.optimizer.v1"
 algorithm = "gepa"
 seed = 1
 minibatch = 4
+
+[proposer]
+model = "chatgpt/{proposer_model}"
 
 [proposer.guidelines]
 format = "structured_markdown"
@@ -133,6 +147,9 @@ _DSPY_TOML = """schema_version = "hillclimb.optimizer.v1"
 algorithm = "gepa"
 seed = 1
 minibatch = 4
+
+[proposer]
+model = "chatgpt/{proposer_model}"
 
 [proposer.guidelines]
 rules = [
@@ -202,6 +219,9 @@ _GEPA_AI_TOML = """schema_version = "hillclimb.optimizer.v1"
 algorithm = "gepa"
 seed = 1
 minibatch = 4
+
+[proposer]
+model = "chatgpt/{proposer_model}"
 
 [proposer.guidelines]
 rules = [
@@ -321,7 +341,8 @@ proposer_requests_per_minute = 30
 proposer_tokens_per_minute = 500_000
 
 [runtime.container.role]
-runtime_revision = "starter-container-role-v1"
+# The daemon requires a bare 64-hex artifact hash: sha256("starter-container-role-v1").
+runtime_revision = "ef58521da9f75daaf29bfefc6724746d5ff061a1148ad06fc33ab831c238fe88"
 workspace_manifest_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
 [runtime.container.role.agent]
@@ -585,7 +606,8 @@ proposer_requests_per_minute = 30
 proposer_tokens_per_minute = 500_000
 
 [runtime.harbor.role]
-runtime_revision = "starter-harbor-role-v1"
+# The daemon requires a bare 64-hex artifact hash: sha256("starter-harbor-role-v1").
+runtime_revision = "e8101d2299980a896f03bc87dd99101dc752bf59fe5aec09036c921e2b12bb59"
 workspace_manifest_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
 [runtime.harbor.role.agent]
@@ -621,15 +643,15 @@ network = "none"
 
 _TEMPLATES: Mapping[TemplateKind, Mapping[str, str]] = {
     TemplateKind.PYTHON: {
-        "optimizer.toml": _PYTHON_TOML,
+        "optimizer.toml": _PYTHON_TOML.replace("{proposer_model}", _starter_proposer_model()),
         "optimize.py": _PYTHON_STARTER,
     },
     TemplateKind.DSPY: {
-        "optimizer.toml": _DSPY_TOML,
+        "optimizer.toml": _DSPY_TOML.replace("{proposer_model}", _starter_proposer_model()),
         "optimize.py": _DSPY_STARTER,
     },
     TemplateKind.GEPA_AI: {
-        "optimizer.toml": _GEPA_AI_TOML,
+        "optimizer.toml": _GEPA_AI_TOML.replace("{proposer_model}", _starter_proposer_model()),
         "optimize.py": _GEPA_AI_STARTER,
     },
     TemplateKind.CONTAINER: {

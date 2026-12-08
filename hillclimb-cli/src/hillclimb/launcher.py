@@ -14,6 +14,9 @@ import tomllib
 from urllib.parse import unquote, urlsplit
 
 from .client import HillclimbError
+from .release_profile import (
+    EXPERIMENTAL, RELEASE_TEMPER_BACKEND, release_status, validate_release_inventory,
+)
 
 
 class OptimizerType(StrEnum):
@@ -34,42 +37,199 @@ _ALGORITHM_ENTRIES = (
     {"id": "autoresearch", "name": "AR-SINGLE", "optimizer_type": OptimizerType.AUTORESEARCH.value, "developer": "Synth", "aliases": ("ar-single",)},
     {"id": "autoresearch-swarms", "name": "AR-SWARM", "optimizer_type": OptimizerType.AUTORESEARCH.value, "developer": "Synth", "aliases": ("ar-swarm",)},
 )
-class AlgorithmNotShipped(HillclimbError):
+def _installed_release() -> tuple[str | None, tuple[str, ...]]:
+    manifest = Path(__file__).parent / "native" / "manifest.json"
+    try:
+        release = json.loads(manifest.read_bytes())
+    except FileNotFoundError:
+        return None, ()
+    if release.get("channel") != "release":
+        return None, ()
+    return release["version"], validate_release_inventory(release, manifest.parent)
+
+
+RELEASE_VERSION, RELEASE_ALGORITHMS = _installed_release()
+RELEASE_BUILD = RELEASE_VERSION is not None
+GEPA_RELEASE = RELEASE_VERSION == "0.2.0"
+
+
+class ReleaseAlgorithmRefusal(HillclimbError):
+    """Typed release-profile refusal; `code` names the exact reason."""
+
+    code: str
+    algorithm: str
+    release: str | None
+    planned_release: str | None = None
+
+    @property
+    def next_action(self) -> str:
+        from .typed_errors import RELEASE_REFUSAL_NEXT_ACTIONS
+
+        return RELEASE_REFUSAL_NEXT_ACTIONS.get(
+            self.code, "Use an optimizer listed by hillclimb algorithms --json."
+        )
+
+
+class AlgorithmNotShipped(ReleaseAlgorithmRefusal):
     def __init__(self, algorithm: str):
         self.code = "algorithm_not_shipped"
         self.algorithm = algorithm
-        self.planned_release = "0.3.0" if algorithm in ("autoresearch", "autoresearch-swarms") else None
-        detail = f"{algorithm} is unavailable in Hillclimb 0.2.2"
+        self.release = RELEASE_VERSION
+        self.planned_release = (
+            "0.3.0" if GEPA_RELEASE and algorithm in ("autoresearch", "autoresearch-swarms")
+            else None
+        )
+        detail = f"{algorithm} is unavailable in Hillclimb {self.release}"
         if self.planned_release:
             detail += f" (planned for {self.planned_release})"
         super().__init__(detail)
 
 
-def _gepa_release() -> bool:
-    manifest = Path(__file__).parent / "native" / "manifest.json"
-    try:
-        release = json.loads(manifest.read_bytes())
-    except FileNotFoundError:
-        return False
-    return release.get("channel") == "release" and str(release.get("version", "")).startswith("0.2.")
+class ExperimentalOptInRequired(ReleaseAlgorithmRefusal):
+    """An experimental release algorithm was launched without an explicit opt-in."""
+
+    def __init__(self, algorithm: str):
+        self.code = "experimental_opt_in_required"
+        self.algorithm = algorithm
+        self.release = RELEASE_VERSION
+        self.status = EXPERIMENTAL
+        super().__init__(
+            f"{algorithm} is experimental in Hillclimb {self.release}; "
+            "launch it with experimental opt-in"
+        )
 
 
-GEPA_RELEASE = _gepa_release()
+class TopologyNotTemperBacked(ReleaseAlgorithmRefusal):
+    """A release AR launch named a topology that does not run on the Temper machine."""
+
+    def __init__(self, algorithm: str, topology: str):
+        self.code = "topology_not_temper_backed"
+        self.algorithm = algorithm
+        self.topology = topology
+        self.release = RELEASE_VERSION
+        super().__init__(
+            f"Topology {topology!r} does not run on the Temper backend in Hillclimb {self.release}; "
+            "use 'single' (AR-SINGLE) or 'agy-inspired' (AR-SWARM)"
+        )
 
 
-def require_shipped_algorithm(name: str) -> None:
-    if GEPA_RELEASE and name not in ("gepa", "eval"):
-        lowered = name.strip().lower()
-        for entry in _ALGORITHM_ENTRIES:
-            if lowered in (entry["id"], *entry["aliases"]):
-                if entry["id"] == "gepa":
-                    return
-                raise AlgorithmNotShipped(entry["id"])
-        raise AlgorithmNotShipped(lowered)
+class TemperBackendMismatch(ReleaseAlgorithmRefusal):
+    """The installed Temper machine differs from the release's pinned identity."""
+
+    def __init__(self, algorithm: str, observed: dict[str, str], pinned: dict[str, str]):
+        self.code = "temper_backend_mismatch"
+        self.algorithm = algorithm
+        self.release = RELEASE_VERSION
+        self.observed = observed
+        self.pinned = pinned
+        differing = sorted(key for key in pinned if observed.get(key) != pinned[key])
+        super().__init__(
+            f"Installed Temper backend disagrees with Hillclimb {self.release} on {', '.join(differing)}"
+        )
 
 
-ALGORITHMS = tuple({**entry, "version": _ALGORITHM_VERSIONS[entry["id"]]} for entry in _ALGORITHM_ENTRIES
-                   if not GEPA_RELEASE or entry["id"] == "gepa")
+class TemperBackendRequired(ReleaseAlgorithmRefusal):
+    """A release AR launch would run on the native daemon's AR controller instead of Temper."""
+
+    def __init__(self, algorithm: str):
+        self.code = "temper_backend_required"
+        self.algorithm = algorithm
+        self.release = RELEASE_VERSION
+        super().__init__(
+            f"{algorithm} runs only on the Temper backend in Hillclimb {self.release}; "
+            "launch it from a synth.run.request.v2 run request (hillclimb run --config "
+            "request.json --experimental --project P, the SDK, or MCP run_launch)"
+        )
+
+
+def temper_backend_identity() -> dict[str, str]:
+    """Identity of the installed Temper machine that executes AR runs."""
+    import hashlib
+
+    from .autoresearch import temper_machine
+
+    source = Path(temper_machine.__file__).read_bytes()
+    return {
+        "family": temper_machine.DEFINITION_FAMILY,
+        "definition_digest": temper_machine.DEFINITION_DIGEST,
+        "source_sha256": hashlib.sha256(source).hexdigest(),
+    }
+
+
+def pinned_temper_backend() -> dict[str, str] | None:
+    """The release's pinned Temper identity; None in development builds and GEPA-only releases."""
+    if not RELEASE_BUILD:
+        return None
+    return RELEASE_TEMPER_BACKEND.get(RELEASE_VERSION)
+
+
+def require_temper_backend(algorithm: str, topology: str | None) -> None:
+    """Release AR runs execute only on the pinned Temper machine (typed refusal otherwise)."""
+    pinned = pinned_temper_backend()
+    if pinned is None:
+        return
+    from .autoresearch.topologies import get_topology
+
+    canonical = _release_algorithm_id(algorithm)
+    resolved = get_topology(topology or ("single" if canonical == "autoresearch" else "agy-inspired"))
+    if not resolved.supports_continuous_pool:
+        raise TopologyNotTemperBacked(canonical, resolved.name)
+    observed = temper_backend_identity()
+    if any(observed.get(key) != value for key, value in pinned.items()):
+        raise TemperBackendMismatch(canonical, observed, dict(pinned))
+
+
+def _release_algorithm_id(name: str) -> str:
+    lowered = name.strip().lower()
+    return next(
+        (entry["id"] for entry in _ALGORITHM_ENTRIES
+         if lowered in (entry["id"], *entry["aliases"])),
+        lowered,
+    )
+
+
+def algorithm_release_status(name: str) -> str | None:
+    """`supported` or `experimental` in a release build; None in development builds."""
+    if not RELEASE_BUILD:
+        return None
+    return release_status(RELEASE_VERSION, _release_algorithm_id(name))
+
+
+def require_released_algorithm(name: str) -> None:
+    """Refuse algorithms outside the installed release inventory (no launch semantics)."""
+    if not RELEASE_BUILD:
+        return
+    algorithm = _release_algorithm_id(name)
+    if algorithm != "eval" and algorithm not in RELEASE_ALGORITHMS:
+        raise AlgorithmNotShipped(algorithm)
+
+
+def require_shipped_algorithm(name: str, *, experimental: bool = False) -> None:
+    """Admit a launch: shipped in this release, with opt-in for experimental modes.
+
+    Fails closed: a launch surface that does not pass its user's opt-in refuses
+    experimental algorithms in release builds.
+    """
+    require_released_algorithm(name)
+    if not experimental and algorithm_release_status(name) == EXPERIMENTAL:
+        raise ExperimentalOptInRequired(_release_algorithm_id(name))
+
+
+ALGORITHMS = tuple(
+    {
+        **entry,
+        "version": _ALGORITHM_VERSIONS[entry["id"]],
+        **({"status": release_status(RELEASE_VERSION, entry["id"])} if RELEASE_BUILD else {}),
+        **(
+            {"backend": {"kind": "temper", **RELEASE_TEMPER_BACKEND[RELEASE_VERSION]}}
+            if RELEASE_BUILD and entry["optimizer_type"] == OptimizerType.AUTORESEARCH.value
+            and RELEASE_VERSION in RELEASE_TEMPER_BACKEND
+            else {}
+        ),
+    }
+    for entry in _ALGORITHM_ENTRIES
+    if not RELEASE_BUILD or entry["id"] in RELEASE_ALGORITHMS
+)
 ALGORITHM_CHOICES = tuple(value for entry in ALGORITHMS for value in (entry["id"], *entry["aliases"]))
 
 
@@ -134,7 +294,7 @@ def recorded_algorithm_id(name: str) -> str:
 
 
 def canonical_algorithm(name: str) -> str:
-    require_shipped_algorithm(name)
+    require_released_algorithm(name)
     return recorded_algorithm_id(name)
 
 

@@ -35,13 +35,21 @@ _READ_ROUTES = {
 
 
 class GatewayReader:
-    def __init__(self, url: str, headers: Mapping[str, str]) -> None:
+    def __init__(
+        self, url: str, headers: Mapping[str, str], *, transport: httpx.BaseTransport | None = None
+    ) -> None:
         self._url = url
+        self._transport = transport
         self._headers = dict(headers)
         self._polls_observations = False
         self._observation_retry_at = 0.0
         self._unsupported_routes: set[str] = set()
         self._rate_limit_backoff = EndpointRateLimitBackoff()
+
+    def _client(self) -> httpx.Client:
+        # The transport is passed only when injected, so the default stays httpx's own.
+        extra = {"transport": self._transport} if self._transport is not None else {}
+        return httpx.Client(base_url=self._url, headers=self._headers, timeout=10.0, trust_env=False, **extra)
 
     def definitions(self, operator_tools: list[dict[str, object]]) -> list[dict[str, object]]:
         names = {*_READ_ROUTES, McpToolName.LIST.value} - {SNAPSHOT_TOOL, OUTPUTS_TOOL, OUTPUT_TOOL}
@@ -148,7 +156,7 @@ class GatewayReader:
             if retry_after > 0:
                 raise HillclimbError(f"Gateway observation rate limited. Retry after {math.ceil(retry_after)}s.")
         try:
-            with httpx.Client(base_url=self._url, headers=self._headers, timeout=10.0, trust_env=False) as client:
+            with self._client() as client:
                 if name == SNAPSHOT_TOOL and self._polls_observations:
                     return fetch_polled_run_observation(
                         client,
@@ -213,7 +221,7 @@ class GatewayReader:
         path = f"{path}/{output_id}"
         content = bytearray()
         try:
-            with httpx.Client(base_url=self._url, headers=self._headers, timeout=10.0, trust_env=False) as client:
+            with self._client() as client:
                 response = client.get(path)
                 response.raise_for_status()
                 metadata = response.json()

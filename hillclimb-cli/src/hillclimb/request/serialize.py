@@ -44,6 +44,8 @@ def run_request_to_dict(request: RunRequest) -> dict[str, object]:
         doc["random_seed"] = request.random_seed
     if request.labels is not None:
         doc["labels"] = dict(request.labels)
+    if request.experimental:
+        doc["experimental"] = True
 
     if request.objectives is not None:
         obj = request.objectives
@@ -248,6 +250,7 @@ def run_request_to_dict(request: RunRequest) -> dict[str, object]:
                         else None,
                         "seed_policy": dict(tspec.seed_policy) if tspec.seed_policy else None,
                         "seed_harness": dict(tspec.seed_harness) if tspec.seed_harness else None,
+                        "pins": _prune_none(tspec.pins.to_dict()) if tspec.pins else None,
                     }
                 )
                 if tspec is not None
@@ -372,6 +375,13 @@ def run_request_to_dict(request: RunRequest) -> dict[str, object]:
                 "controller_options": dict(ov.controller_options)
                 if ov.controller_options is not None
                 else None,
+                "executor_route": {"provider": ov.executor_route.provider, "model": ov.executor_route.model}
+                if ov.executor_route is not None
+                else None,
+                "verifier_route": {"provider": ov.verifier_route.provider, "model": ov.verifier_route.model}
+                if ov.verifier_route is not None
+                else None,
+                "require_separate_verifier": ov.require_separate_verifier,
             }
         )
         if ov_doc:

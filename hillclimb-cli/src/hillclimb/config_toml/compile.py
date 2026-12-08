@@ -12,9 +12,11 @@ from uuid import UUID
 from ..autoresearch.pricing import is_morph_model
 from ..autoresearch.shoal import is_shoal_model
 from ..launcher import OptimizerType
+from ..provider_policy import require_approved
 from ._common import OptimizerConfigError
 from .algo_sections import GeloSectionConfig
 from .schema import OptimizerConfig
+from ..target_identity import ImageResolver
 
 _CHATGPT_CODEX_ORIGIN = "https://chatgpt.com/backend-api/codex"
 
@@ -25,8 +27,6 @@ PROVIDER_DEFAULTS: Mapping[str, tuple[str, str | None]] = {
     "morph": ("https://api.morphllm.com/v1", "MORPH_API_KEY"),
     "shoal": ("https://shoal.usesynth.ai/v1", "SHOAL_API_KEY"),
     "anthropic": ("https://api.anthropic.com", "ANTHROPIC_API_KEY"),
-    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
-    "google": ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
     "openrouter": ("https://openrouter.ai/api", "OPENROUTER_API_KEY"),
     "groq": ("https://api.groq.com/openai", "GROQ_API_KEY"),
     "together": ("https://api.together.xyz", "TOGETHER_API_KEY"),
@@ -53,8 +53,16 @@ def require_live_campaign(document: Mapping[str, object]) -> None:
         raise ValueError("Only live execution is supported. Supply a live campaign config.")
 
 
+# The SDK's in-process proposer server (the caller's own function); not a model provider.
+_SDK_LOOPBACK_PROPOSER = "loopback"
+
+
 def _proposer_provider(
-    model: str | None, explicit: str | None, *, origin: str | None,
+    model: str | None,
+    explicit: str | None,
+    *,
+    origin: str | None,
+    sdk_loopback: bool = False,
 ) -> str | None:
     selected = explicit.strip().lower() if explicit else ""
     if not selected and model:
@@ -67,6 +75,9 @@ def _proposer_provider(
             selected = low.split("/", 1)[0]
         elif origin in (None, _CHATGPT_CODEX_ORIGIN) and low.startswith(("gpt-", "o3", "o4")):
             selected = "chatgpt"
+    if selected and not (sdk_loopback and selected == _SDK_LOOPBACK_PROPOSER):
+        # A named or inferred proposer provider must be in the approved fleet.
+        require_approved(selected, site="optimizer proposer")
     return "chatgpt" if selected == "codex" else selected or None
 
 
@@ -84,6 +95,9 @@ def resolve_proposer_endpoint(
         proposer_model or opt_cfg.proposer.model,
         proposer_provider or opt_cfg.proposer.provider,
         origin=raw_url,
+        # Only an explicit in-process caller (the SDK loopback server) may name `loopback`;
+        # a config file's `[proposer] provider = "loopback"` is still refused.
+        sdk_loopback=proposer_provider == _SDK_LOOPBACK_PROPOSER,
     )
     defaults = PROVIDER_DEFAULTS.get(provider_key) if provider_key is not None else None
     if provider_key == "chatgpt" and raw_url is not None and raw_url.rstrip("/") != _CHATGPT_CODEX_ORIGIN:
@@ -251,6 +265,20 @@ def build_search_options(
     return {}
 
 
+def derive_spend_ceilings(cap_micros: int, queue: Mapping[str, int]) -> tuple[int, int]:
+    """Return ``(rollout_ceiling_micros, effect_ceiling_micros)`` for a campaign.
+
+    One rollout reserves at most ``min($0.025, cap / max(4, 2 * slots))``; a single effect
+    (a proposer call) at most ``min($0.10, cap / 4)`` but never below the rollout ceiling.
+    The engine requires rollout ceiling <= effect ceiling, and a Harbor agent proxy's
+    per-request ceiling <= rollout ceiling (``HarborTarget.to_runtime_config`` clamps it).
+    """
+    rollout_slots = max(1, int(queue["slots"]))
+    rollout_ceiling = max(1, min(25_000, cap_micros // max(4, rollout_slots * 2)))
+    effect_ceiling = max(rollout_ceiling, min(100_000, max(1, cap_micros // 4)))
+    return rollout_ceiling, effect_ceiling
+
+
 def build_role_profile(
     opt_cfg: OptimizerConfig,
     *,
@@ -265,7 +293,10 @@ def build_role_profile(
     """Build daemon ``runtime.*.role`` profile with auth env and reasoning effort."""
     p_model = proposer_model or opt_cfg.proposer.model or "default"
     provider = _proposer_provider(
-        p_model, proposer_provider or opt_cfg.proposer.provider, origin=upstream_origin.rstrip("/"),
+        p_model,
+        proposer_provider or opt_cfg.proposer.provider,
+        origin=upstream_origin.rstrip("/"),
+        sdk_loopback=proposer_provider == _SDK_LOOPBACK_PROPOSER,
     )
     wire_model = p_model
     if provider in {"chatgpt", "morph", "reflection", "synth", "shoal"}:
@@ -335,8 +366,14 @@ def compile_optimizer_toml_to_campaign(
     proposer_effort: Optional[str] = None,
     iterations_override: Optional[int] = None,
     seed_override: Optional[int] = None,
+    image_resolver: Optional[ImageResolver] = None,
 ) -> dict[str, object]:
-    """Compile a declarative ``OptimizerConfig`` into a Rust daemon ``CampaignConfig`` dict."""
+    """Compile a declarative ``OptimizerConfig`` into a Rust daemon ``CampaignConfig`` dict.
+
+    ``[target.pins]`` are enforced here, before launch: a Harbor image pin resolves through
+    ``image_resolver`` (or a digest-qualified ``agent_image``). The resolved identity is recorded
+    on the campaign as ``target_identity``.
+    """
     if opt_cfg.optimizer_type is OptimizerType.AUTORESEARCH:
         raise OptimizerConfigError(
             "Autoresearch optimizer.toml should be dispatched via the autoresearch runtime, "
@@ -357,11 +394,7 @@ def compile_optimizer_toml_to_campaign(
     )
     cap_micros = max(1, int(round(opt_cfg.stop.cap_usd * 1_000_000)))
     queue = opt_cfg.limits.to_queue_limits()
-    rollout_slots = max(1, int(queue["slots"]))
-    rollout_ceiling_micros = max(1, min(25_000, cap_micros // max(4, rollout_slots * 2)))
-    effect_ceiling_micros = max(
-        rollout_ceiling_micros, min(100_000, max(1, cap_micros // 4))
-    )
+    rollout_ceiling_micros, effect_ceiling_micros = derive_spend_ceilings(cap_micros, queue)
     prompt_levers = tuple(opt_cfg.policy.write_mask.mutable_levers or ("stage2_system",))
 
     if opt_cfg.target.kind == "synthetic":
@@ -504,6 +537,7 @@ def compile_optimizer_toml_to_campaign(
             timeout_seconds=opt_cfg.target.timeout_seconds,
             tasks=task_map,
             metadata_sha256=target_metadata_sha256,
+            pins=opt_cfg.target.pins,
         )
         runtime_block = target_obj.to_runtime_config(
             seed_policy_content=seed_policy_content,
@@ -519,6 +553,8 @@ def compile_optimizer_toml_to_campaign(
             workspace=opt_cfg.target.workspace,
             timeout_seconds=opt_cfg.target.timeout_seconds,
             tasks=harbor_tasks,
+            pins=opt_cfg.target.pins,
+            image_resolver=image_resolver,
         )
         runtime_block = harbor_obj.to_runtime_config(
             seed_policy_content=seed_policy_content,
@@ -526,6 +562,7 @@ def compile_optimizer_toml_to_campaign(
             role_profile=role_profile,
             rollout_admission=rollout_admission,
         )
+    target_identity = (target_obj if opt_cfg.target.kind == "container" else harbor_obj).run_identity_receipt()
 
     daemon_algorithm = "gepa" if opt_cfg.algorithm == "gepa-ai" else opt_cfg.algorithm
     campaign_doc: dict[str, object] = {
@@ -550,6 +587,8 @@ def compile_optimizer_toml_to_campaign(
         campaign_doc["final_evaluation"] = "external_sealed"
     if run_id is not None:
         campaign_doc["run_id"] = str(run_id)
+    if target_identity is not None:
+        campaign_doc["target_identity"] = target_identity
     return campaign_doc
 
 
@@ -622,6 +661,7 @@ def compile_plan_to_daemon_campaign(
             timeout_seconds=(plan.target.timeout_seconds or 30) if plan.target else 30,
             suite=plan.target.suite if plan.target else None,
             workspace=plan.target.workspace if plan.target else None,
+            pins=plan.target.pins if plan.target and tkind in {"harbor", "container"} else None,
         ),
         limits=LimitsConfig(
             max_rpm=plan.requests_per_minute_max,
@@ -683,4 +723,12 @@ def compile_plan_to_daemon_campaign(
                 opts["slot_turns_enabled"] = True
                 campaign["algorithm_id"] = "autoresearch-swarms"
             search_block["options"] = opts
+    from ..launcher import algorithm_release_status
+
+    request = getattr(plan, "request", None)
+    if getattr(request, "experimental", False) and algorithm_release_status(
+        str(campaign["algorithm_id"])
+    ) == "experimental":
+        # The plan passed release admission with the caller's opt-in; the daemon re-checks it.
+        campaign["experimental"] = True
     return campaign

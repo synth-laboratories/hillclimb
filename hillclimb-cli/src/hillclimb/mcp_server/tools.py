@@ -14,7 +14,9 @@ from uuid import UUID
 
 from .. import launcher
 from ..autoresearch.mcp_bridge import start_autoresearch_mcp_session, start_plan_mcp_session
-from ..autoresearch.request import is_autoresearch_algorithm, is_autoresearch_config_mapping
+from ..autoresearch.request import (
+    is_autoresearch_algorithm, is_autoresearch_config_mapping, requested_autoresearch_admission,
+)
 from ..client import Event, HillclimbError, Run, launch
 from ..config_toml import (
     OptimizerConfig,
@@ -24,6 +26,7 @@ from ..config_toml import (
     load_optimizer_toml,
 )
 from ..config_toml.compile import require_live_campaign
+from ..target_admission import require_container_target_capabilities
 from ..logs import HttpClient, format_event_line, validate_daemon_url
 from ..removed_knobs import reject_plateau_rounds, reject_rounds
 from ..request import (
@@ -35,6 +38,8 @@ from ..request import (
     run_request_from_mapping,
 )
 from .capabilities import MCP_TOOL_NAMES, McpToolName, collect_capabilities
+from .evidence import EvidenceToolName
+from .harbor_tools import HarborToolName, harbor_list_document
 from .failures import (
     _SEARCH_SPLITS,
     _inspect_ledger_failures,
@@ -52,6 +57,7 @@ from .session import _JsonRpcError, _RunSession, _new_run_id, _parse_uuid
 from .tools_control import _OperatorControlMixin
 from .tools_io import _OperatorIoMixin
 from .wire_ids import build_event_page
+from ..typed_errors import ErrorCode
 
 __all__ = [
     "MCP_TOOL_NAMES",
@@ -63,6 +69,28 @@ __all__ = [
     "session_tool_definitions",
 ]
 
+
+
+def _experimental_argument(arguments: Mapping[str, object]) -> bool:
+    value = arguments.get("experimental", False)
+    if type(value) is not bool:
+        raise ValueError("experimental must be a boolean")
+    return value
+
+
+def _admit_mcp_launch(
+    algorithm: Optional[str], document: Optional[Mapping[str, object]], *, experimental: bool
+) -> None:
+    """Admit a non-RunRequest launch; experimental algorithms need explicit opt-in."""
+    requested = algorithm
+    if document is not None and is_autoresearch_config_mapping(document):
+        requested, document_opt_in = requested_autoresearch_admission(document)
+        experimental = experimental or document_opt_in
+    elif requested is None and document is not None:
+        configured = document.get("algorithm_id") or document.get("algorithm")
+        requested = configured if isinstance(configured, str) else None
+    if requested is not None:
+        launcher.require_shipped_algorithm(requested, experimental=experimental)
 
 class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
     """Bounded 12-tool `run_*` operator and opt-in session-attach handlers mixed into ``McpServer``."""
@@ -180,9 +208,13 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
                     raise ValueError("Only live execution is supported. Set execution_mode='live' in the run request.")
                 if arguments.get("random_seed") is not None:
                     v2_req = replace(v2_req, random_seed=int(arguments["random_seed"]))  # type: ignore[arg-type]
+                if _experimental_argument(arguments):
+                    v2_req = replace(v2_req, experimental=True)
                 resolved_plan = plan_run(v2_req, base_dir=base_dir, interactive_tty=True)
             except RequestRefusalError as refusal:
-                raise ValueError(f"{refusal.code}: {refusal}") from refusal
+                if isinstance(refusal.__cause__, launcher.ReleaseAlgorithmRefusal):
+                    raise refusal.__cause__
+                raise  # The protocol layer renders the typed code, violations and next_action.
 
             if dry_run:
                 return {"dry_run": True, "plan": resolved_plan.to_dict()}
@@ -231,6 +263,7 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
                 return self._snapshot_for_session(session, session.latest_status)
 
             campaign = compile_plan_to_daemon_campaign(resolved_plan, run_id=run_uuid)
+            require_container_target_capabilities(campaign)
             with ExitStack() as stack:
                 run.directory.parent.mkdir(parents=True, exist_ok=True)
                 temp = stack.enter_context(
@@ -265,8 +298,9 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
             return self._snapshot_for_session(session, status)
 
         if config_path is None and config_obj is None:
-            raise ValueError(
-                "missing_run_request: specify request, request_path, config, config_path, or url"
+            raise RequestRefusalError(
+                "specify request, request_path, config, config_path, or url",
+                code=ErrorCode.MISSING_RUN_REQUEST, field="request",
             )
 
         run_uuid = (
@@ -307,6 +341,7 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
             ar_doc = dict(config_obj)
         if ar_doc is not None:
             require_live_campaign(ar_doc)
+        _admit_mcp_launch(algorithm, ar_doc, experimental=_experimental_argument(arguments))
 
         if is_autoresearch_algorithm(algorithm) or (
             ar_doc is not None and is_autoresearch_config_mapping(ar_doc)
@@ -362,6 +397,7 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
                 else:
                     campaign = dict(ar_doc)
                 campaign["run_id"] = str(run_uuid)
+                require_container_target_capabilities(campaign)
                 run.directory.parent.mkdir(parents=True, exist_ok=True)
                 temp = stack.enter_context(
                     tempfile.NamedTemporaryFile(mode="w+", dir=run.directory.parent, suffix=".json")
@@ -651,6 +687,9 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
             McpToolName.FAILURES.value: lambda: self._tool_run_failures(arguments),
             McpToolName.RESULT.value: lambda: self._tool_run_result(arguments),
             McpToolName.OUTPUT_READ.value: lambda: self._tool_run_output_read(arguments),
+            EvidenceToolName.READ_RESEARCH_LOG.value: lambda: self._tool_read_research_log(arguments),
+            EvidenceToolName.COMPARE_RUNS.value: lambda: self._tool_compare_runs(arguments),
+            HarborToolName.LIST.value: lambda: harbor_list_document(arguments),
             SessionToolName.LIST.value: lambda: self._tool_session_list(arguments),
             SessionToolName.READ_TRANSCRIPT.value: lambda: self._tool_session_read_transcript(arguments),
             SessionToolName.SUBMIT_PROMPT.value: lambda: self._tool_session_submit_prompt(arguments),

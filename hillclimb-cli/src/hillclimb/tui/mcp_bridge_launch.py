@@ -136,6 +136,7 @@ def launch_run_tool(bridge: Any, args: Mapping[str, Any]) -> dict[str, Any]:
         "suite": str(args["suite"]) if args.get("suite") else None,
         "reasoning_effort": str(args["reasoning_effort"]) if args.get("reasoning_effort") else None,
         "sandbox_backend": str(args.get("sandbox_backend") or "docker"),
+        "experimental": args.get("experimental") is True,
     }
     has_v2_opts = target == "local" and (requires_local or wall_time is not None)
     if args.get("preflight") is True:

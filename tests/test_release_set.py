@@ -9,8 +9,38 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from release_set import PLATFORMS, canonical
+from release_set import (
+    DAEMON_MAX_MIB,
+    PLATFORMS,
+    canonical,
+    expected_native_profile,
+)
 from verify_publish import verify, verify_registry_files
+
+
+class NativeProfileSelection(unittest.TestCase):
+    def test_v02_and_v03_profiles_and_unknown_refusal(self):
+        self.assertEqual(expected_native_profile("0.2.2"), (["gepa"], None))
+        self.assertEqual(
+            expected_native_profile("0.3.0"),
+            (
+                ["gepa", "autoresearch", "autoresearch-swarms"],
+                {
+                    "gepa": "supported",
+                    "autoresearch": "experimental",
+                    "autoresearch-swarms": "experimental",
+                },
+            ),
+        )
+        self.assertEqual(
+            expected_native_profile("0.3.1.dev4")[0],
+            ["gepa", "autoresearch", "autoresearch-swarms"],
+        )
+        self.assertGreaterEqual(DAEMON_MAX_MIB, 64)
+        with self.assertRaisesRegex(ValueError, "no native algorithm profile"):
+            expected_native_profile("0.4.0")
+        with self.assertRaisesRegex(ValueError, "invalid release version"):
+            expected_native_profile("not-a-version")
 
 
 class RegistrySelection(unittest.TestCase):
@@ -44,6 +74,8 @@ class RealCohort(unittest.TestCase):
 
                     shutil.copyfile(w, tmp / w.name)
                 manifest = json.loads((root / "publish-manifest.json").read_bytes())
+                tag = f"v{manifest['version']}"
+                channel = manifest["channel"]
                 cohort = json.loads((root / "cohort.json").read_bytes())
                 if mutation == "extra":
                     (tmp / "extra.whl").touch()
@@ -79,7 +111,7 @@ class RealCohort(unittest.TestCase):
                 raw = canonical(manifest)
                 (tmp / "publish-manifest.json").write_bytes(raw)
                 with self.assertRaises(ValueError):
-                    verify(tmp, "v0.2.0", "stable", hashlib.sha256(raw).hexdigest())
+                    verify(tmp, tag, channel, hashlib.sha256(raw).hexdigest())
 
 
 if __name__ == "__main__":

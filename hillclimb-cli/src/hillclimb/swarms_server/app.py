@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 import hmac
 import os
+import signal
 from typing import Any
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from .experiments import build_experiments_router
 from .manager import RunManager, SwarmsServerConfig
 from .routes_resources import build_resources_router
 from .routes_logs import build_logs_router
+from .routes_operator import build_operator_router
 from .routes_runs import build_runs_router
 from .routes_temper_boxes import create_temper_boxes_router
 from .wire import API_VERSION, SwarmsHttpError, build_version_info, new_wire_id, problem_response
@@ -104,7 +106,7 @@ def create_app(
                     headers={"X-Request-Id": req_id},
                 )
                 return resp
-            if expected_token is not None and not hmac.compare_digest(token, expected_token):
+            if expected_token is not None and not hmac.compare_digest(token.encode(), expected_token.encode()):
                 resp = problem_response(
                     401,
                     type_uri="urn:synth:error:unauthenticated",
@@ -115,6 +117,7 @@ def create_app(
                     headers={"X-Request-Id": req_id},
                 )
                 return resp
+            request.state.gateway_owner_authenticated = expected_token is not None
         response = await call_next(request)
         if "x-request-id" not in response.headers:
             response.headers["X-Request-Id"] = req_id
@@ -219,6 +222,9 @@ def create_app(
     app.include_router(proxy_router)
     app.include_router(build_logs_router(manager))
     app.include_router(build_runs_router(manager, box_store=box_store, owner_token_configured=expected_token is not None))
+    app.include_router(
+        build_operator_router(no_auth=cfg.no_auth, owner_token_configured=expected_token is not None)
+    )
     app.include_router(build_experiments_router(manager))
     app.include_router(build_resources_router(manager))
     app.include_router(create_temper_boxes_router(box_store, emit_event=_emit_box_event))
@@ -230,7 +236,29 @@ create_swarms_app = create_app
 
 def serve_uvicorn(config: SwarmsServerConfig) -> None:
     """Run the Swarms gateway synchronously under uvicorn."""
+    app = create_app(config)
+    run_uvicorn_stopping_daemons(app, host=config.host, port=config.port)
+
+
+def _exit_on_sigterm(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+def run_uvicorn_stopping_daemons(app: Any, *, host: str, port: int) -> None:
+    """Serve under uvicorn so a SIGTERM still stops the specialty daemons this gateway launched.
+
+    After a graceful shutdown uvicorn restores the previous SIGTERM handler and re-raises the
+    signal. With the default handler that kills the interpreter before `atexit` runs, which
+    orphans every live specialty daemon (SYN-6559). Turning SIGTERM into SystemExit lets the
+    `specialty_daemon_control` atexit hook stop them.
+    """
     import uvicorn
 
-    app = create_app(config)
-    uvicorn.run(app, host=config.host, port=config.port, log_level="info")
+    from . import specialty_daemon_control  # registers the atexit hook that stops tracked daemons
+
+    del specialty_daemon_control
+    previous = signal.signal(signal.SIGTERM, _exit_on_sigterm)
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="info")
+    finally:
+        signal.signal(signal.SIGTERM, previous)

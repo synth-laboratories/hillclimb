@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import re
 import subprocess
 import sys
+from pathlib import Path
 from uuid import UUID
 
 from .. import bench, inference, launcher
@@ -55,6 +55,9 @@ class _ArgumentParser(argparse.ArgumentParser):
                 error = {"code": "invalid_arguments", "command": self.prog,
                          "next_action": f"Check {self.prog} --help for accepted arguments."}
             receipt = {"schema_version": "hillclimb.cli.usage-error.v1", "error": error, "exit_code": 2}
+            prefix = "the following arguments are required: "
+            if message.startswith(prefix):
+                receipt["error"]["required_arguments"] = message.removeprefix(prefix).split(", ")
             self.exit(2, json.dumps(receipt) + "\n")
         super().error(message)
 
@@ -69,6 +72,7 @@ def _output_parent() -> argparse.ArgumentParser:
 
 def _cli_version() -> str:
     from importlib.metadata import PackageNotFoundError, version
+
     import tomllib
 
     pyproject = Path(__file__).resolve().parents[3] / "pyproject.toml"
@@ -136,6 +140,78 @@ def _parser() -> argparse.ArgumentParser:
         "--daemon", default=launcher.default_daemon()
     )
     commands = parser.add_subparsers(dest="operation", required=True)
+
+    from .operator_commands import execute_operator_view
+
+    from .harbor_commands import register_harbor
+    from .wiki_commands import register_wiki
+
+    register_wiki(commands, output)
+    register_harbor(commands, output)
+
+    recording = argparse.ArgumentParser(add_help=False)
+    recording.add_argument(
+        "--glyph-stream", type=Path, default=argparse.SUPPRESS, help="Read a Glyph recording",
+    )
+    project = commands.add_parser(
+        "project", parents=[output, recording], help="Manage AR projects",
+    )
+    project.set_defaults(handler=execute_operator_view, glyph_stream=None)
+    project_actions = project.add_subparsers(dest="project_action", required=True)
+    new_project = project_actions.add_parser("new", parents=[output, recording])
+    new_project.add_argument("name")
+    new_project.add_argument("--config", type=Path, help="Project configuration TOML to copy")
+    new_project.add_argument("--project-id", type=UUID, help="Stable ID for retrying project creation")
+    project_actions.add_parser("list", parents=[output, recording])
+    for action in ("show", "archive"):
+        target = project_actions.add_parser(action, parents=[output, recording])
+        target.add_argument("project_id", type=UUID)
+
+    from ..operator_batch import JOB_KINDS
+
+    batch = commands.add_parser("batch", parents=[output], help="Manage deferred AR project batches")
+    batch.set_defaults(handler=execute_operator_view, glyph_stream=None)
+    batch_actions = batch.add_subparsers(dest="batch_action", required=True)
+    for action in ("submit", "show", "poll", "cancel", "wait"):
+        target = batch_actions.add_parser(action, parents=[output])
+        target.add_argument("--project", type=UUID, required=True)
+        target.add_argument("--job-id", type=UUID, required=True)
+        if action != "show":
+            target.add_argument("--env-file", type=Path)
+        if action == "submit":
+            target.add_argument("--run-id", type=UUID, required=True)
+            target.add_argument("--kind", choices=JOB_KINDS, required=True)
+            target.add_argument("--input", type=Path, required=True)
+            target.add_argument("--wall-seconds", type=int, required=True)
+            target.add_argument("--proof", action="store_true", help="Refuse OpenAI API for a Synth proof")
+
+    feed = commands.add_parser("feed", parents=[output, recording], help="Read AR project reports")
+    feed.set_defaults(handler=execute_operator_view, glyph_stream=None)
+    feed.add_argument("--decisions-only", action="store_true")
+    feed_actions = feed.add_subparsers(dest="feed_action")
+    feed_reply = feed_actions.add_parser("reply", parents=[output, recording])
+    feed_reply.add_argument("report_id", type=UUID)
+    feed_reply.add_argument("text")
+    feed_reply.add_argument("--op-id", type=UUID, help="Stable steering operation ID for retries")
+    feed_dispatch = feed_actions.add_parser(
+        "dispatch", parents=[output, recording], help="Dispatch due AR reports and decisions"
+    )
+    feed_dispatch.add_argument("--project", type=UUID)
+
+
+    dashboard = commands.add_parser(
+        "dashboard", parents=[output, recording], help="Show status across AR projects",
+    )
+    dashboard.set_defaults(handler=execute_operator_view, glyph_stream=None)
+    dashboard_views = dashboard.add_mutually_exclusive_group()
+    dashboard_views.add_argument("--tui", action="store_true")
+    dashboard_views.add_argument("--rex", action="store_true")
+    dashboard_views.add_argument(
+        "--web", action="store_true", help="Serve a read-only browser dashboard on 127.0.0.1",
+    )
+    dashboard.add_argument(
+        "--port", type=int, default=0, help="Port for --web (default: any free port)",
+    )
 
     inference.add_arguments(commands.add_parser("inference", help="Local inference providers"))
     bench.add_arguments(commands.add_parser("bench", parents=[output], help="List, run, and inspect benchmark presets"), output)
@@ -238,6 +314,9 @@ def _parser() -> argparse.ArgumentParser:
     mcp_parser = commands.add_parser(
         "mcp", parents=[output], help="Run the dual-profile stdio JSON-RPC 2.0 MCP server (operator or --agent-slot)"
     )
+    mcp_parser.add_argument("--operator-tools", action="store_true", help="Expose AR operator views")
+    mcp_parser.add_argument("--operator-write", action="store_true", help="Allow AR operator writes in local stdio MCP")
+    mcp_parser.add_argument("--glyph-stream", type=Path, help="Read a Glyph recording")
     mcp_parser.add_argument("--run-id", type=parse_cli_run_id, help="Attach default run UUID")
     mcp_parser.add_argument("--directory", type=Path, help="Run directory for --run-id")
     mcp_endpoint = mcp_parser.add_mutually_exclusive_group()
@@ -367,8 +446,13 @@ def _parser() -> argparse.ArgumentParser:
         if name in ("start", "run"):
             source.add_argument("--container", help="Start a configured container by ID")
             run.add_argument("--config-dir", type=Path)
+            run.add_argument("--project", type=UUID, help="AR project UUID")
         if name != "eval":
-            run.add_argument("--algorithm", choices=None if launcher.GEPA_RELEASE else launcher.ALGORITHM_CHOICES)
+            run.add_argument("--algorithm", choices=None if launcher.RELEASE_BUILD else launcher.ALGORITHM_CHOICES)
+            run.add_argument(
+                "--experimental", action="store_true",
+                help="Opt in to experimental algorithms (AR-SINGLE, AR-SWARM)",
+            )
             run.add_argument("--dry-run", action="store_true", help="Run $0 Stage A RunPlanner (hc.plan) without launching")
             run.add_argument("--cost-usd-max", type=str, help="Declarative Limits.cost_usd_max decimal cap")
             run.add_argument("--wall-seconds-max", type=int, help="Declarative Limits.wall_time_seconds_max cap")

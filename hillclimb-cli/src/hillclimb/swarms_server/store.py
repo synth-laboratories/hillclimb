@@ -480,6 +480,17 @@ class SwarmsStore:
                 self._write_conn.execute("UPDATE run_native_daemons SET pid = ? WHERE run_id = ?", (pid, run_id))
             return bool(adopted)
 
+    def adopt_temper_execution(self, run_id: str, owner_id: str) -> bool:
+        """Claim an interrupted in-process (Temper-path) run for this gateway."""
+        with self._write_tx():
+            return bool(self._write_conn.execute(
+                "UPDATE run_execution_owners SET owner_id = ?, claimed_at = ? "
+                "WHERE run_id = ? AND NOT EXISTS (SELECT 1 FROM run_native_daemons WHERE run_id = ?) "
+                "AND EXISTS (SELECT 1 FROM runs WHERE run_id = ? "
+                "AND execution_closed = 0 AND state IN ('running', 'pausing', 'paused', 'cancelling'))",
+                (owner_id, utc_now_rfc3339(), run_id, run_id, run_id),
+            ).rowcount)
+
     def native_daemon_sequence(self, run_id: str) -> int:
         with self._lock:
             row = self._write_conn.execute(

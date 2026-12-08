@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import runpy
 import subprocess
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -20,8 +21,9 @@ PLATFORM_TAGS: dict[tuple[str, str], str] = {
     ("Linux", "aarch64"): "manylinux_2_28_aarch64",
 }
 
+AR_SWARM_QUALIFICATION_ENV = "HILLCLIMB_AR_SWARM_QUALIFICATION"
+
 DAEMON_BINARY_ENV = "HILLCLIMB_DAEMON_BINARY"
-PLATFORM_TAG_ENV = "HILLCLIMB_PLATFORM_TAG"
 SOURCE_COMMIT_ENV = "HILLCLIMB_SOURCE_COMMIT"
 NOTICE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt", "PROVENANCE.md")
 
@@ -106,10 +108,8 @@ def _verify_release_provenance(
 
 
 def _verify_linux_abi(binary: Path, tag: str) -> None:
-    match = re.fullmatch(r"manylinux_(\d+)_(\d+)_(x86_64|aarch64)", tag)
-    if match is None:
+    if not tag.startswith("manylinux_2_28"):
         return
-    max_glibc = (int(match.group(1)), int(match.group(2)))
     try:
         headers = subprocess.check_output(
             ["readelf", "--file-header", "--version-info", str(binary)],
@@ -121,8 +121,8 @@ def _verify_linux_abi(binary: Path, tag: str) -> None:
     if re.search(r"^\s*Machine:\s+" + re.escape(machine) + r"\s*$", headers, re.M) is None:
         raise RuntimeError(f"Native daemon architecture disagrees with {tag}")
     versions = re.findall(r"\bName: GLIBC_(\d+)\.(\d+)", headers)
-    if "Name: GLIBC_PRIVATE" in headers or any((int(major), int(minor)) > max_glibc for major, minor in versions):
-        raise RuntimeError(f"Native daemon requires GLIBC symbols newer than the {tag} ABI")
+    if "Name: GLIBC_PRIVATE" in headers or any((int(major), int(minor)) > (2, 28) for major, minor in versions):
+        raise RuntimeError("Native daemon requires GLIBC symbols newer than the manylinux_2_28 ABI")
 
 
 def _verify_macos_abi(binary: Path, tag: str) -> None:
@@ -163,13 +163,6 @@ class NativeHook(BuildHookInterface):
         if host not in PLATFORM_TAGS:
             raise RuntimeError(f"Unqualified wheel platform: {host}")
         target_tag = PLATFORM_TAGS[host]
-        configured_tag = os.environ.get(PLATFORM_TAG_ENV, "").strip()
-        if configured_tag:
-            expected_arch = "arm64" if host == ("Darwin", "arm64") else host[1]
-            expected_prefix = "macosx_" if host[0] == "Darwin" else "manylinux_"
-            if not (configured_tag.startswith(expected_prefix) and configured_tag.endswith(f"_{expected_arch}")):
-                raise RuntimeError(f"{PLATFORM_TAG_ENV} {configured_tag!r} disagrees with host {host}")
-            target_tag = configured_tag
 
         binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
         receipt = _verify_optional_receipt(
@@ -195,28 +188,61 @@ class NativeHook(BuildHookInterface):
             if channel not in {"dev", "nightly", "release"}:
                 raise RuntimeError(f"Unsupported HILLCLIMB_BUILD_CHANNEL: {channel!r}")
             manifest_payload["channel"] = channel
+        gate_data: bytes | None = None
+        gate_filename: str | None = None
         if channel == "release":
             manifest_payload["sourceFilesSha256"] = _verify_release_provenance(
                 repo, receipt, source_commit, source_dirty, self.metadata.version, target_tag,
             )
             _verify_linux_abi(binary.resolve(), target_tag)
             _verify_macos_abi(binary.resolve(), target_tag)
-            if self.metadata.version.startswith("0.2."):
-                capabilities = json.loads(subprocess.check_output(
-                    [str(binary.resolve()), "capabilities"], timeout=10,
-                ))
-                if capabilities.get("algorithms") != ["gepa"]:
-                    raise RuntimeError(f"Hillclimb {self.metadata.version} requires the GEPA-only native build")
-                manifest_payload["algorithms"] = capabilities["algorithms"]
-                helper = binary.with_name("hillclimb-self-trial-mcp")
-                _verify_linux_abi(helper.resolve(), target_tag)
-                _verify_macos_abi(helper.resolve(), target_tag)
-                with helper.open("rb") as stream:
-                    helper_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if helper_digest != receipt.get("self_trial_sha256"):
-                    raise RuntimeError("Native self-trial MCP helper disagrees with its build receipt")
-                manifest_payload["self_trial_sha256"] = helper_digest
-                build_data.setdefault("force_include", {})[str(helper)] = "hillclimb/native/" + helper.name
+            release_profile = runpy.run_path(
+                str(root / "src/hillclimb/release_profile.py")
+            )
+            profile = release_profile["RELEASE_PROFILES"].get(self.metadata.version)
+            if profile is None:
+                raise RuntimeError(f"No native release profile for Hillclimb {self.metadata.version}")
+            configured_gate = os.environ.get(AR_SWARM_QUALIFICATION_ENV, "").strip()
+            receipt_gate = receipt.get("arSwarmQualificationSha256")
+            if configured_gate:
+                gate = Path(configured_gate).expanduser().resolve()
+                with gate.open("rb") as stream:
+                    gate_data = stream.read(release_profile["AR_GATE_BYTES_MAX"] + 1)
+                gate_digest = hashlib.sha256(gate_data).hexdigest()
+                if receipt_gate != gate_digest:
+                    raise RuntimeError("Native build and wheel require the same AR-SWARM promotion evidence")
+                manifest_payload["arSwarmQualificationSha256"] = gate_digest
+                gate_filename = release_profile["AR_GATE_FILENAME"]
+            elif receipt_gate is not None:
+                raise RuntimeError(
+                    f"Native receipt binds AR-SWARM promotion evidence; set {AR_SWARM_QUALIFICATION_ENV}"
+                )
+            release_profile["validate_release_manifest"](
+                {**manifest_payload, "algorithms": list(profile[1])}, gate=gate_data,
+            )
+            manifest_payload["algorithmStatus"] = dict(
+                release_profile["RELEASE_STATUS"][self.metadata.version]
+            )
+            expected_algorithms = list(profile[1])
+            capabilities = json.loads(subprocess.check_output(
+                [str(binary.resolve()), "capabilities"], timeout=10,
+            ))
+            if capabilities.get("algorithms") != expected_algorithms:
+                raise RuntimeError(f"Native release algorithms must be {expected_algorithms}")
+            if capabilities.get("algorithm_status") != manifest_payload["algorithmStatus"]:
+                raise RuntimeError(
+                    f"Native release algorithm status must be {manifest_payload['algorithmStatus']}"
+                )
+            manifest_payload["algorithms"] = capabilities["algorithms"]
+            helper = binary.with_name("hillclimb-self-trial-mcp")
+            _verify_linux_abi(helper.resolve(), target_tag)
+            _verify_macos_abi(helper.resolve(), target_tag)
+            with helper.open("rb") as stream:
+                helper_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if helper_digest != receipt.get("self_trial_sha256"):
+                raise RuntimeError("Native self-trial MCP helper disagrees with its build receipt")
+            manifest_payload["self_trial_sha256"] = helper_digest
+            build_data.setdefault("force_include", {})[str(helper)] = "hillclimb/native/" + helper.name
         kernel_inputs = receipt.get("kernel_inputs")
         if isinstance(kernel_inputs, dict) and isinstance(kernel_inputs.get("sha256"), str):
             manifest_payload["kernelInputsSha256"] = kernel_inputs["sha256"]
@@ -233,6 +259,10 @@ class NativeHook(BuildHookInterface):
         force_include = build_data.setdefault("force_include", {})
         force_include[str(binary.resolve())] = "hillclimb/native/hillclimb-daemon"
         force_include[str(manifest_path)] = "hillclimb/native/manifest.json"
+        if gate_data is not None and gate_filename is not None:
+            staged_gate = manifest_path.with_name(gate_filename)
+            staged_gate.write_bytes(gate_data)
+            force_include[str(staged_gate)] = "hillclimb/native/" + gate_filename
         for notice_name in NOTICE_FILES:
             for candidate in (repo / notice_name, repo / "docs" / notice_name):
                 if candidate.is_file():

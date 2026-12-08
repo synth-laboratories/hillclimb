@@ -7,7 +7,6 @@ import logging
 import math
 import os
 import shutil
-import signal
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -29,6 +28,19 @@ from ..sdk.campaign import Campaign
 from ..sdk.receipt import RunReceipt
 from .ar_event_projector import _is_num
 from .daemon_event_stream import DaemonEventStream
+from .specialty_daemon_control import (  # noqa: F401 - re-exported for callers and tests
+    _LAUNCHED_DAEMON_PIDS,
+    _LIVE_DAEMON_LOCK,
+    _LIVE_DAEMON_PIDS,
+    _RESUME_ACK_SECONDS,
+    _launched_daemon_pids,
+    _live_daemon_pids,
+    _NativePauseControl,
+    _reap_if_child,
+    _stop_abandoned_daemons,
+    _stop_daemon_pid,
+    _track_daemon_pid,
+)
 from .specialty_limits import SpecialtyLimitGuard, positive_limit
 from .store import SwarmsStore
 
@@ -38,7 +50,7 @@ if TYPE_CHECKING:
 __all__ = [
     "_GELO_DECISION_SCHEMA", "_GEPA_DECISION_SCHEMA", "_MAPO_DECISION_SCHEMA",
     "_MIPRO_DECISION_SCHEMA", "_NATIVE_DECISION_SCHEMAS", "_OHCO_DECISION_SCHEMA",
-    "_NativeDaemonUnconfirmed", "_SpecialtyDaemonFailure", "_cancelled_specialty_receipt",
+    "_NativeDaemonUnconfirmed", "_NativePauseControl", "_SpecialtyDaemonFailure", "_cancelled_specialty_receipt",
     "_daemon_supports_gateway_wall_policy", "_gelo_paired_evidence", "_gepa_decision_evidence",
     "_gepa_validation_measurements", "_is_daemon_executable", "_mapo_decision_evidence",
     "_mapo_validation_measurements", "_mipro_decision_evidence", "_mipro_full_validation",
@@ -56,8 +68,6 @@ _NATIVE_DECISION_SCHEMAS = frozenset({
     _GEPA_DECISION_SCHEMA, _GELO_DECISION_SCHEMA, _MAPO_DECISION_SCHEMA,
     _MIPRO_DECISION_SCHEMA, _OHCO_DECISION_SCHEMA,
 })
-
-
 class _NativeDaemonUnconfirmed(HillclimbError):
     """The gateway can no longer verify the daemon it adopted."""
 
@@ -171,26 +181,6 @@ def _sync_daemon_trials(
                     best_val = mean_v
             last_extra = {"policy_id": pid, "task_id": task_label, "split": split, "val_score": fscore}
     return last_rowid, last_extra, best_val
-
-
-def _stop_daemon_pid(pid: int | None, *, fast: bool) -> None:
-    if not isinstance(pid, int) or pid <= 0:
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return
-    deadline = time.monotonic() + (0.3 if fast else 1.5)
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return
-        time.sleep(0.05)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        return
 
 
 def _cancelled_specialty_receipt(
@@ -463,152 +453,160 @@ def _run_daemon_specialty_loop(
             camp = Campaign._start_daemon(payload, run=Run(camp_uuid, run_dir, sock), daemon=daemon_bin, tick_millis=2)
         else:
             camp = Campaign.start(payload, daemon=daemon_bin, directory=run_dir, run_id=camp_uuid, socket_path=sock, tick_millis=2)
-    if (seed_rows := camp.ledger_rows("SELECT seed_policy_id FROM runs LIMIT 1")) and isinstance(seed_rows[0].get("seed_policy_id"), str):
-        seed_pid = seed_rows[0]["seed_policy_id"]
-    daemon_pid: int | None = None
-    t0, after_seq, last_rid, total_seen = time.monotonic(), 0, 0, [0]
-    if recovered:
-        started_at = rec.get("started_at")
-        if isinstance(started_at, str):
-            t0 -= max(0.0, time.time() - datetime.fromisoformat(started_at).timestamp())
-        after_seq = store.native_daemon_sequence(run_id)
-    deadline = t0 + max(30.0, float(plan.wall_time_seconds_max) + 15.0)
-    val_by_policy: dict[str, list[float]] = {}
-    all_by_policy: dict[str, list[float]] = {}
-    cancel_sent, daemon_paused, track_spend = False, False, payload.get("runtime") != "synthetic"
-    limit_guard = SpecialtyLimitGuard(
-        plan.tokens_max, callback_target=callback_target, proposer_srv=proposer_srv,
-        wall_seconds=None if live.native_wall_policy else float(plan.wall_time_seconds_max),
-        plateau_seconds=positive_limit(plan.plateau_seconds_max) or None, evaluations_max=plan.evaluations_max,
-    )
-    status: dict[str, Any] = {}
-    visuals: dict[str, Any] = {}
-    champion_doc: dict[str, Any] | None = None
-    revisions: list[dict[str, object]] = []
-    streams_validation = canon_algo in {"gepa", "gepa-ai", "mipro", "mapo", "ohco"}
-    decision_producer = {
-        "gepa": _gepa_decision_evidence, "gepa-ai": _gepa_decision_evidence, "go-ex": _gelo_paired_evidence,
-        "mapo": _mapo_decision_evidence, "mipro": _mipro_decision_evidence, "ohco": _ohco_decision_evidence,
-    }.get(canon_algo)
-    evidence_sequence, last_validation_score, next_evidence_read = -1, None, t0
-    published_decisions: set[tuple[str, str]] = set()
-    published_validation: set[tuple[str, str, str, str, str]] = set()
-    persisted_best = rec.get("best_score") if recovered else None
+    daemon_pid: int | None = None if recovered else camp.daemon_pid
+    _track_daemon_pid(daemon_pid)
+    # Until the poll loop below owns it, any failure must still stop the daemon just launched.
+    try:
+        if (seed_rows := camp.ledger_rows("SELECT seed_policy_id FROM runs LIMIT 1")) and isinstance(seed_rows[0].get("seed_policy_id"), str):
+            seed_pid = seed_rows[0]["seed_policy_id"]
+        t0, after_seq, last_rid, total_seen = time.monotonic(), 0, 0, [0]
+        if recovered:
+            started_at = rec.get("started_at")
+            if isinstance(started_at, str):
+                t0 -= max(0.0, time.time() - datetime.fromisoformat(started_at).timestamp())
+            after_seq = store.native_daemon_sequence(run_id)
+        deadline = t0 + max(30.0, float(plan.wall_time_seconds_max) + 15.0)
+        val_by_policy: dict[str, list[float]] = {}
+        all_by_policy: dict[str, list[float]] = {}
+        cancel_sent, track_spend = False, payload.get("runtime") != "synthetic"
+        pause_control = _NativePauseControl()
+        limit_guard = SpecialtyLimitGuard(
+            plan.tokens_max, callback_target=callback_target, proposer_srv=proposer_srv,
+            wall_seconds=None if live.native_wall_policy else float(plan.wall_time_seconds_max),
+            plateau_seconds=positive_limit(plan.plateau_seconds_max) or None, evaluations_max=plan.evaluations_max,
+        )
+        status: dict[str, Any] = {}
+        visuals: dict[str, Any] = {}
+        champion_doc: dict[str, Any] | None = None
+        revisions: list[dict[str, object]] = []
+        streams_validation = canon_algo in {"gepa", "gepa-ai", "mipro", "mapo", "ohco"}
+        decision_producer = {
+            "gepa": _gepa_decision_evidence, "gepa-ai": _gepa_decision_evidence, "go-ex": _gelo_paired_evidence,
+            "mapo": _mapo_decision_evidence, "mipro": _mipro_decision_evidence, "ohco": _ohco_decision_evidence,
+        }.get(canon_algo)
+        evidence_sequence, last_validation_score, next_evidence_read = -1, None, t0
+        published_decisions: set[tuple[str, str]] = set()
+        published_validation: set[tuple[str, str, str, str, str]] = set()
+        persisted_best = rec.get("best_score") if recovered else None
 
-    def _note_validation_improvement(score: float) -> None:
-        nonlocal persisted_best
-        if persisted_best is None or score > persisted_best:
-            persisted_best = score
-            limit_guard.note_score(score)
-            store.update_run(run_id, best_score=score)
+        def _note_validation_improvement(score: float) -> None:
+            nonlocal persisted_best
+            if persisted_best is None or score > persisted_best:
+                persisted_best = score
+                limit_guard.note_score(score)
+                store.update_run(run_id, best_score=score)
 
-    def _publish_validation(algo: object) -> None:
-        nonlocal last_validation_score
-        objective_id = plan.objectives.primary or "reward"
-        if canon_algo in {"gepa", "gepa-ai"}:
-            points = _gepa_validation_measurements(algo, objective_id)
-        elif canon_algo in {"mapo", "ohco"}:
-            points = (
-                _mapo_validation_measurements(algo, objective_id) if canon_algo == "mapo"
-                else _ohco_validation_measurements(algo, objective_id, seed_pid)
-            )
+        def _publish_validation(algo: object) -> None:
+            nonlocal last_validation_score
+            objective_id = plan.objectives.primary or "reward"
+            if canon_algo in {"gepa", "gepa-ai"}:
+                points = _gepa_validation_measurements(algo, objective_id)
+            elif canon_algo in {"mapo", "ohco"}:
+                points = (
+                    _mapo_validation_measurements(algo, objective_id) if canon_algo == "mapo"
+                    else _ohco_validation_measurements(algo, objective_id, seed_pid)
+                )
+                for point in points:
+                    if point.identity in published_validation:
+                        continue
+                    published_validation.add(point.identity)
+                    if last_validation_score is None or point.value > last_validation_score:
+                        last_validation_score = point.value
+                        _note_validation_improvement(point.value)
+                    if publish_objective is not None:
+                        publish_objective(point)
+                return
+            else:
+                full = _mipro_full_validation(algo)
+                if not full:
+                    return
+                seed, baseline = next(iter(full.items()))
+                incumbent, best = max(full.items(), key=lambda item: item[1])
+                mipro_points = [ObjectiveMeasurement(0, objective_id, baseline, "validation", "baseline", "seed")]
+                if incumbent != seed and best > baseline:
+                    mipro_points.append(ObjectiveMeasurement(0, objective_id, best, "validation", "promotion", incumbent))
+                points = iter(mipro_points)
             for point in points:
-                if point.identity in published_validation:
-                    continue
-                published_validation.add(point.identity)
                 if last_validation_score is None or point.value > last_validation_score:
                     last_validation_score = point.value
                     _note_validation_improvement(point.value)
-                if publish_objective is not None:
-                    publish_objective(point)
-            return
-        else:
-            full = _mipro_full_validation(algo)
-            if not full:
+                    if publish_objective is not None:
+                        publish_objective(point)
+
+        def _publish_decisions(algo: object) -> None:
+            if decision_producer is None:
                 return
-            seed, baseline = next(iter(full.items()))
-            incumbent, best = max(full.items(), key=lambda item: item[1])
-            mipro_points = [ObjectiveMeasurement(0, objective_id, baseline, "validation", "baseline", "seed")]
-            if incumbent != seed and best > baseline:
-                mipro_points.append(ObjectiveMeasurement(0, objective_id, best, "validation", "promotion", incumbent))
-            points = iter(mipro_points)
-        for point in points:
-            if last_validation_score is None or point.value > last_validation_score:
-                last_validation_score = point.value
-                _note_validation_improvement(point.value)
-                if publish_objective is not None:
-                    publish_objective(point)
+            for decision in decision_producer(algo):
+                identity = (decision["schema_version"], decision["evidence_id"])
+                if identity not in published_decisions:
+                    emit_event(
+                        run_id, kind="run.algorithm_evidence", payload=decision,
+                        original_kind={"go-ex": "paired_decision", "gepa": "generation_decision", "gepa-ai": "generation_decision"}.get(canon_algo, "optimizer_decision"),
+                    )
+                    published_decisions.add(identity)
 
-    def _publish_decisions(algo: object) -> None:
-        if decision_producer is None:
-            return
-        for decision in decision_producer(algo):
-            identity = (decision["schema_version"], decision["evidence_id"])
-            if identity not in published_decisions:
+        if recovered:
+            for event in store.events_of_kind(run_id, "run.algorithm_evidence"):
+                evidence = event.get("payload")
+                if isinstance(evidence, Mapping) and evidence.get("schema_version") in _NATIVE_DECISION_SCHEMAS:
+                    published_decisions.add((evidence["schema_version"], str(evidence["evidence_id"])))
+
+        recovery_lease = store.native_daemon(run_id) if recovered else None
+        unconfirmed = False
+
+        def _read_native_status(client: Client) -> dict[str, Any]:
+            try:
+                response = dict(client.status())
+            except HillclimbError as exc:
+                if recovered:
+                    raise _NativeDaemonUnconfirmed("Could not read the recovered native daemon") from exc
+                raise
+            if recovered and (
+                recovery_lease is None or response.get("run_id") != str(camp_uuid)
+                or response.get("pid") != recovery_lease[1]
+            ):
+                raise _NativeDaemonUnconfirmed("Recovered native daemon identity changed")
+            return response
+
+        def _process_daemon_envelope(seq: int, env: Mapping[str, Any]) -> None:
+            nonlocal after_seq, last_rid
+            if seq <= after_seq:
+                return
+            after_seq = seq
+            ek = str(env.get("kind") or "update")
+            if ek == "created":
+                store.upsert_task(run_id, "seed", "completed")
                 emit_event(
-                    run_id, kind="run.algorithm_evidence", payload=decision,
-                    original_kind={"go-ex": "paired_decision", "gepa": "generation_decision", "gepa-ai": "generation_decision"}.get(canon_algo, "optimizer_decision"),
+                    run_id, kind="run.started", original_kind="created",
+                    extra={"algorithm": canon_algo, "step": env.get("step"), "native_sequence": after_seq},
                 )
-                published_decisions.add(identity)
-
-    if recovered:
-        for event in store.events_of_kind(run_id, "run.algorithm_evidence"):
-            evidence = event.get("payload")
-            if isinstance(evidence, Mapping) and evidence.get("schema_version") in _NATIVE_DECISION_SCHEMAS:
-                published_decisions.add((evidence["schema_version"], str(evidence["evidence_id"])))
-
-    recovery_lease = store.native_daemon(run_id) if recovered else None
-    unconfirmed = False
-
-    def _read_native_status(client: Client) -> dict[str, Any]:
-        try:
-            response = dict(client.status())
-        except HillclimbError as exc:
-            if recovered:
-                raise _NativeDaemonUnconfirmed("Could not read the recovered native daemon") from exc
-            raise
-        if recovered and (
-            recovery_lease is None or response.get("run_id") != str(camp_uuid)
-            or response.get("pid") != recovery_lease[1]
-        ):
-            raise _NativeDaemonUnconfirmed("Recovered native daemon identity changed")
-        return response
-
-    def _process_daemon_envelope(seq: int, env: Mapping[str, Any]) -> None:
-        nonlocal after_seq, last_rid
-        if seq <= after_seq:
-            return
-        after_seq = seq
-        ek = str(env.get("kind") or "update")
-        if ek == "created":
-            store.upsert_task(run_id, "seed", "completed")
-            emit_event(
-                run_id, kind="run.started", original_kind="created",
-                extra={"algorithm": canon_algo, "step": env.get("step"), "native_sequence": after_seq},
-            )
-        elif ek != "completed" and not (ek == "in_doubt" and status.get("remote_wall_unconfirmed") is True):
-            extra = {k: v for k, v in env.items() if k not in {"kind", "run_id", "seq"} and isinstance(v, (str, int, float, bool, type(None)))}
-            extra["native_sequence"] = after_seq
-            if ek == "settled":
-                last_rid, s_extra, best_val = _sync_daemon_trials(
-                    camp, run_id=run_id, store=store, last_rowid=last_rid,
-                    val_by_policy=val_by_policy, all_by_policy=all_by_policy, total_seen=total_seen,
-                )
-                if s_extra:
-                    extra.update(s_extra)
-                if not streams_validation:
-                    limit_guard.note_score(best_val)
-                updates: dict[str, Any] = {}
-                if isinstance(status.get("rollouts_completed"), int):
-                    updates["metric_calls"] = int(status["rollouts_completed"])
-                if track_spend and _is_num(status.get("spent_micros")):
-                    updates["spent_usd"] = int(status["spent_micros"]) / 1_000_000.0
-                if not streams_validation and best_val is not None and (cur := store.get_run(run_id)) is not None and (cur["best_score"] is None or best_val > float(cur["best_score"])):
-                    updates["best_score"] = best_val
-                updates.update(limit_guard.store_updates((store.get_run(run_id) or {}).get("metadata")))
-                if updates and not live.pause_event.is_set():
-                    store.update_run(run_id, **updates)
-            emit_event(run_id, kind=f"run.{ek}", original_kind=ek, extra=extra)
+            elif ek != "completed" and not (ek == "in_doubt" and status.get("remote_wall_unconfirmed") is True):
+                extra = {k: v for k, v in env.items() if k not in {"kind", "run_id", "seq"} and isinstance(v, (str, int, float, bool, type(None)))}
+                extra["native_sequence"] = after_seq
+                if ek == "settled":
+                    last_rid, s_extra, best_val = _sync_daemon_trials(
+                        camp, run_id=run_id, store=store, last_rowid=last_rid,
+                        val_by_policy=val_by_policy, all_by_policy=all_by_policy, total_seen=total_seen,
+                    )
+                    if s_extra:
+                        extra.update(s_extra)
+                    if not streams_validation:
+                        limit_guard.note_score(best_val)
+                    updates: dict[str, Any] = {}
+                    if isinstance(status.get("rollouts_completed"), int):
+                        updates["metric_calls"] = int(status["rollouts_completed"])
+                    if track_spend and _is_num(status.get("spent_micros")):
+                        updates["spent_usd"] = int(status["spent_micros"]) / 1_000_000.0
+                    if not streams_validation and best_val is not None and (cur := store.get_run(run_id)) is not None and (cur["best_score"] is None or best_val > float(cur["best_score"])):
+                        updates["best_score"] = best_val
+                    updates.update(limit_guard.store_updates((store.get_run(run_id) or {}).get("metadata")))
+                    if updates and not live.pause_event.is_set():
+                        store.update_run(run_id, **updates)
+                emit_event(run_id, kind=f"run.{ek}", original_kind=ek, extra=extra)
+    except BaseException:
+        if not recovered:
+            _stop_daemon_pid(daemon_pid, fast=True)
+        raise
 
     event_stream: DaemonEventStream | None = None
     try:
@@ -625,7 +623,7 @@ def _run_daemon_specialty_loop(
             if not recovered and daemon_pid is not None and native_target:
                 store.record_native_daemon(run_id, str(sock), daemon_pid)
             if recovered:
-                daemon_paused = status.get("status") == "paused"
+                pause_control = _NativePauseControl(paused=status.get("status") == "paused")
                 last_rid, _, _ = _sync_daemon_trials(
                     camp, run_id=run_id, store=store, last_rowid=0,
                     val_by_policy=val_by_policy, all_by_policy=all_by_policy, total_seen=total_seen,
@@ -634,6 +632,8 @@ def _run_daemon_specialty_loop(
             while live.native_wall_policy or time.monotonic() < deadline:
                 sse_events, sse_eof = event_stream.next_batch(timeout=0.25)
                 status = _read_native_status(client)
+                pause_control.observe(status.get("status"))
+                pause_requested = live.pause_event.is_set()
                 if _is_num(status.get("pid")) and int(status["pid"]) > 0:
                     daemon_pid = int(status["pid"])
                 if live.stop_event.is_set():
@@ -645,12 +645,8 @@ def _run_daemon_specialty_loop(
                 ):
                     cancel_sent = True
                     _cmd(Command.CANCEL)
-                if live.pause_event.is_set() and not daemon_paused and not cancel_sent:
-                    daemon_paused = True
-                    _cmd(Command.PAUSE)
-                elif not live.pause_event.is_set() and daemon_paused and not cancel_sent:
-                    daemon_paused = False
-                    _cmd(Command.RESUME)
+                if not cancel_sent and (pause_command := pause_control.command_for(pause_requested)) is not None:
+                    _cmd(pause_command)
                 while live.steering_messages:
                     _cmd(Command.STEER, live.steering_messages.pop(0))
 
@@ -683,7 +679,7 @@ def _run_daemon_specialty_loop(
                     raise _SpecialtyDaemonFailure(str(status["daemon_error"]), status)
                 if status.get("status") in _sdk_common._TERMINAL_STATUSES:
                     break
-                if status.get("status") == "paused" and not live.pause_event.is_set() and not cancel_sent:
+                if not cancel_sent and pause_control.is_self_pause(status.get("status"), pause_requested=pause_requested):
                     cancel_sent = True
                     _cmd(Command.CANCEL)
             else:

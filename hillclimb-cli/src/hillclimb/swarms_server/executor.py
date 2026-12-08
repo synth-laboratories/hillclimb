@@ -15,6 +15,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from ..autoresearch.temper_checkpoint import load_checkpoint
 from .. import launcher as _launcher
 from .. import request as _req
 from ..autoresearch import slot_wait as _slot_wait
@@ -158,6 +159,8 @@ class LiveRun:
     thread: threading.Thread | None = None
     native_campaign: Campaign | None = None
     native_wall_policy: bool = False
+    # Set when a restarted gateway adopts a Temper-path run: resume from its checkpoint.
+    resume_checkpoint: bool = False
     limit_stop_reason: str | None = None  # set by the limit watchdog before it sets stop_event
 
     dispatch_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -317,7 +320,29 @@ def resolve_plan(
         validate_allowed_model(model)
     except ValueError as exc:
         raise _http_422("provider_policy_invalid", "Disallowed model", str(exc)) from exc
+    _require_approved_model_provider(model)
     return algorithm, topology, workers, steps, model
+
+
+def _require_approved_model_provider(model: str) -> None:
+    """Refuse a launch model whose provider a release build cannot route to, at admission.
+
+    The planner applies the same allowlist to `execution_override.model_pool`; checking here
+    keeps the refusal a typed 422 before a run exists, never a run that fails afterwards.
+    """
+    from ..request.model_routes import model_route_from_id
+    from ..request.planner_preflight import _unapproved_provider_violations
+
+    route = model_route_from_id(model)
+    if not route.provider:
+        return
+    violations = _unapproved_provider_violations([route.provider.lower()], "model")
+    if violations:
+        raise SwarmsHttpError(
+            422, code="provider_not_approved", title="Provider not approved",
+            detail=violations[0].message, retryable=False,
+            extra={"next_action": "Launch with a model on an approved provider, e.g. chatgpt/gpt-6-luna."},
+        )
 
 
 def _finalize_success(
@@ -623,12 +648,16 @@ def execute_run_worker(
                     return float(current["wall_time_seconds"] or active_plan.wall_time_seconds_max) - elapsed
 
                 try:
+                    resume = (
+                        load_checkpoint(run_dir, run_id=str(rec["hillclimb_run_id"]), plan=active_plan)
+                        if live.resume_checkpoint else None
+                    )
                     result, _ = run_plan_autoresearch(
                         active_plan, target=adapter, output_dir=run_dir,
                         run_id=str(rec["hillclimb_run_id"]), on_event=on_v2_ev, stop_event=live.stop_event,
                         pause_event=live.pause_event, run_log=run_log, limit_stop=lambda: live.limit_stop_reason,
                         admit_dispatch=lambda should_stop: live.admit_dispatch(should_stop, limit_reached=_wall_reached),
-                        remaining_wall_seconds=_remaining_wall_seconds,
+                        remaining_wall_seconds=_remaining_wall_seconds, resume=resume,
                     )
                 except BaseException:
                     if isinstance(adapter, HarborTargetAdapter):

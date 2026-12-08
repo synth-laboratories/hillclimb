@@ -14,6 +14,13 @@ from typing import Any, Mapping, Optional
 import httpx
 
 from ..program import Program
+from ..target_identity import (
+    ResolvedTargetIdentity,
+    TargetIdentityKind,
+    TargetPins,
+    enforce_pins,
+    resolve_container_identity,
+)
 from .sandboxes import usd_to_micros
 from .target_types import TargetEvalResult, TargetEvalStatus, TargetProgramSpec
 from .topologies.base import AgentSlot
@@ -24,6 +31,16 @@ __all__ = ["ContainerTargetAdapter"]
 def _sha256_mapping(candidate: Mapping[str, str]) -> str:
     payload = json.dumps(dict(sorted(candidate.items())), sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def _trial_join(task_id: str, rollout_doc: Mapping[str, Any]) -> dict[str, str]:
+    """Join keys for one container rollout: its rollout id and, when Harbor ran it, the Harbor trial id."""
+    join = {"task_id": task_id}
+    for key in ("rollout_id", "harbor_trial_id"):
+        value = rollout_doc.get(key)
+        if isinstance(value, str) and value.strip():
+            join[key] = value
+    return join
 
 
 class ContainerTargetAdapter:
@@ -39,9 +56,11 @@ class ContainerTargetAdapter:
         harness: str = "prompt_program",
         provider: str = "loopback",
         timeout_seconds: float = 30.0,
+        pins: Optional[TargetPins] = None,
     ) -> None:
         if not base_url.startswith(("http://", "https://")):
             raise ValueError(f"ContainerTargetAdapter requires an HTTP(S) base_url, got {base_url!r}")
+        self.pins = pins
         self.base_url = base_url.rstrip("/")
         self.tasks = {str(k): dict(v) for k, v in tasks.items()}
         self._seed_policy = {str(k): str(v) for k, v in (seed_policy or {}).items()}
@@ -51,6 +70,33 @@ class ContainerTargetAdapter:
         self.timeout_seconds = max(1.0, float(timeout_seconds))
         self.name = f"container:{self.base_url}"
         self._cached_program: Optional[TargetProgramSpec] = None
+
+    def run_identity_receipt(self) -> Optional[dict[str, object]]:
+        """Resolve the container's image/evaluator identity from ``GET /metadata`` and enforce pins.
+
+        Pinned: an unreadable ``/metadata`` refuses with ``target_image_unresolved`` /
+        ``target_evaluator_unresolved`` and a mismatch with its ``*_pin_mismatch`` code.
+        Unpinned: an unreadable ``/metadata`` records ``None``.
+        """
+        task_id = f"{self.namespace}/{self.harness}"
+        try:
+            with httpx.Client(timeout=self.timeout_seconds, trust_env=False) as client:
+                resp = client.get(f"{self.base_url}/metadata")
+                resp.raise_for_status()
+                doc = resp.json()
+        except (httpx.HTTPError, ValueError):
+            doc = None
+        if not isinstance(doc, Mapping):
+            if self.pins is None or self.pins.is_empty:
+                return None
+            unresolved = ResolvedTargetIdentity(
+                kind=TargetIdentityKind.SYNTH_CONTAINERS, task_id=task_id,
+                image_ref=None, image_digest=None, evaluator_digest=None,
+            )
+            enforce_pins(unresolved, self.pins)
+            return None
+        identity = enforce_pins(resolve_container_identity(doc, task_id=task_id), self.pins)
+        return identity.to_receipt(self.pins)
 
     def describe_program(self) -> TargetProgramSpec:
         if self._cached_program is not None:
@@ -253,6 +299,7 @@ class ContainerTargetAdapter:
                 total_llm_usd: Optional[float] = None
                 task_feedback: list[str] = []
                 task_tokens: int | None = None
+                trial_joins: list[dict[str, str]] = []
                 for idx, rollout_task_id in enumerate(task_ids):
                     rollout_body: dict[str, Any] = {
                         "task_id": rollout_task_id,
@@ -279,6 +326,7 @@ class ContainerTargetAdapter:
                     r_doc = r_resp.json()
                     if not isinstance(r_doc, Mapping):
                         raise ValueError("container rollout endpoint returned non-object JSON")
+                    trial_joins.append(_trial_join(rollout_task_id, r_doc))
                     if task_id is not None and "rollout_id" in r_doc:
                         r_doc = self._read_task_reward(client, r_doc, rev_id, capture_feedback=capture_feedback)
                     raw_val = r_doc.get(spec.objective_sensor)
@@ -361,6 +409,7 @@ class ContainerTargetAdapter:
             metadata=MappingProxyType(
                 {
                     "task_count": len(scores),
+                    "trials": tuple(trial_joins),
                     **({"tokens": task_tokens} if task_tokens is not None else {}),
                     "base_url": self.base_url,
                     "objective_direction": spec.objective_direction,

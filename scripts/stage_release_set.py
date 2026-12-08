@@ -15,6 +15,7 @@ from release_set import (
     bounded,
     canonical,
     digest,
+    expected_native_profile,
     require,
     sha,
     verify_wheel,
@@ -57,6 +58,7 @@ def main():
             "commit": args.source_commit,
             "git_ls_tree_sha256": sha(tree),
         }
+        expected_algorithms, expected_status = expected_native_profile(version)
         platform_rows = {}
         for path in args.installed_report:
             raw = bounded(path, 2 * 1024**2)
@@ -64,12 +66,23 @@ def main():
             m = report["manifest"]
             platform = m["platform"]
             require(
-                platform in PLATFORMS
-                and platform not in platform_rows
-                and report["passed"] > 0
-                and report["headless_checks_passed"] > 0
-                and report["native_algorithms"] == ["gepa"],
-                "missing or duplicate installed qualification",
+                platform in PLATFORMS and platform not in platform_rows,
+                f"missing or duplicate installed qualification platform: {platform!r}",
+            )
+            require(
+                report["passed"] > 0 and report["headless_checks_passed"] > 0,
+                f"installed qualification has no passing checks for {platform}",
+            )
+            require(
+                report["native_algorithms"] == expected_algorithms
+                and (
+                    expected_status is None
+                    or m.get("algorithmStatus") == expected_status
+                ),
+                f"installed qualification algorithm profile mismatch for {platform}: "
+                f"got algorithms={report.get('native_algorithms')!r} "
+                f"status={m.get('algorithmStatus')!r}, expected "
+                f"algorithms={expected_algorithms!r} status={expected_status!r}",
             )
             wheel = args.assets / f"synth_hillclimb-{version}-py3-none-{platform}.whl"
             row = verify_wheel(wheel, version, platform, source)

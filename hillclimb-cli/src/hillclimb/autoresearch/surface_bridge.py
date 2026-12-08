@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
+from uuid import UUID
 
 from ..removed_knobs import DEFAULT_PLATEAU_SECONDS, effective_wall_seconds
 from .request import (
@@ -172,6 +173,7 @@ def run_autoresearch_cli(
     output_dir: Optional[Path],
     run_id: Optional[str],
     json_mode: bool,
+    project_id: UUID | None = None,
 ) -> dict[str, Any]:
     """Thin CLI bridge invoked by `hillclimb run <request.toml>` for autoresearch requests."""
     if config_doc is not None:
@@ -191,6 +193,27 @@ def run_autoresearch_cli(
     req = OptimizationRequest.from_mapping(raw, source_path=config_path)
     if req.loopback:
         raise ValueError("Only live execution is supported. Disable loopback in the run config.")
+    from .. import launcher
+    from ..client import LaunchRefusal
+
+    # This route runs the in-process AR runtime, never the Temper machine: a topology the
+    # Temper machine cannot run is refused by name, and a release build refuses the route.
+    launcher.require_temper_backend(req.algorithm, req.topology)
+    if launcher.RELEASE_BUILD:
+        raise LaunchRefusal(
+            "ar_request_file_unsupported",
+            "AR request files do not run on the Temper machine in this release. Write a "
+            "synth.run.request.v2 file and run hillclimb run --config request.json "
+            "--experimental --project P.",
+            2,
+        )
+    from ..operator_projects import bind_run
+
+    if run_id is not None:
+        bind_run(
+            project_id, run_id=UUID(run_id), algorithm=req.algorithm,
+            directory=output_dir or req.output_dir,
+        )
     result = run_optimization_request(req, output_dir=output_dir, run_id=run_id)
     payload: dict[str, Any] = {
         "run_id": result.run_id,

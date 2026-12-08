@@ -14,6 +14,7 @@ import time
 from typing import Any, Optional
 
 from ..client import Event, HillclimbError, Run
+from ..config_toml.compile import derive_spend_ceilings
 from ..config_toml import (
     OptimizerConfig,
     WriteMaskConfig,
@@ -60,6 +61,7 @@ from .inprocess import (
     _select_from_target_metrics,
 )
 from .loopback import _CLOSEOUT_SENTINEL_ID, _LoopbackCallbackTarget, _LoopbackProposerServer
+from .proposer_preflight import proposer_required, require_codex_sign_in
 from .receipt import RunReceipt
 from .targets import ContainerTarget, HarborTarget
 
@@ -83,6 +85,43 @@ def _attach_plan_and_receipt(
     return replace(res, plan=plan, receipt=receipt)
 
 
+def _result_from_plan_receipt(
+    receipt: RunReceipt,
+    events: Sequence[Mapping[str, object]],
+    plan: ResolvedRunPlan,
+) -> OptimizationResult:
+    spent = receipt.spent_usd_micros
+    tokens = receipt.tokens_used
+    return OptimizationResult(
+        run_id=receipt.run_id,
+        status=receipt.status,
+        algorithm=receipt.algorithm,
+        best_candidate=receipt.best_candidate,
+        best_candidate_map=dict(receipt.best_candidate_map),
+        champion_policy_id=receipt.champion_policy_id,
+        seed_score=receipt.seed_score,
+        best_score=receipt.best_score,
+        val_scores=dict(receipt.val_scores),
+        heldout_score=receipt.heldout_score,
+        seed_heldout_score=receipt.seed_heldout_score,
+        spent_usd=(spent.value / 1_000_000) if spent.value is not None else None,
+        total_tokens=tokens.value,
+        steps=receipt.steps,
+        metric_calls=receipt.metric_calls,
+        stop_reason=receipt.stop_reason,
+        pareto_frontier=receipt.pareto_frontier,
+        objective_metrics={k: dict(v) for k, v in receipt.objective_metrics.items()},
+        fell_back_to_seed=receipt.fell_back_to_seed,
+        write_mask_refusals=receipt.write_mask_refusals,
+        run_directory=receipt.run_directory,
+        events=tuple(dict(e) for e in events),
+        candidate_maps={k: dict(v) for k, v in receipt.candidate_maps.items()},
+        plan=plan,
+        receipt=receipt,
+        target_identity=dict(receipt.target_identity) if receipt.target_identity is not None else None,
+    )
+
+
 def _run_declarative_request(
     request_or_plan: RunRequest | ResolvedRunPlan,
     *,
@@ -103,7 +142,7 @@ def _run_declarative_request(
         if isinstance(request_or_plan, ResolvedRunPlan)
         else plan_run(request_or_plan)
     )
-    require_shipped_algorithm(plan.algorithm)
+    require_shipped_algorithm(plan.algorithm, experimental=plan.request.experimental)
     run_id = _new_run_id()
     run_dir = (
         Path(directory).expanduser().resolve()
@@ -195,15 +234,21 @@ def optimize(
     objective_aggregator: Optional[Callable[[Mapping[str, float]], float]] = None,
     loopback: bool = False,
     on_event: Optional[Callable[[Mapping[str, object]], None]] = None,
+    experimental: bool = False,
     **removed: Any,
 ) -> Any:
     """Optimize a ``RunRequest`` (returning ``RunReceipt``) or ergonomic callback/target seed.
 
+    ``experimental=True`` opts in to experimental release algorithms (AR-SINGLE,
+    AR-SWARM in Hillclimb 0.3.0); a ``ResolvedRunPlan`` carries its request's opt-in.
+
     Runs stop on ``cap_usd``/``cost_usd_max``, ``wall_time_seconds_max``, plateau, or
     ``max_metric_calls``; removed iteration-count knobs raise.
     """
+    if type(experimental) is not bool:
+        raise TypeError("optimize() experimental must be a boolean")
     if algo is not None:
-        require_shipped_algorithm(algo)
+        require_shipped_algorithm(algo, experimental=experimental)
     for key in removed:
         if key in ROUND_KEYS:
             raise rounds_removed(f"optimize({key}=...)")
@@ -213,6 +258,8 @@ def optimize(
         raise HillclimbError("Only live execution is supported for new SDK runs.")
     eff_val = validation if validation else val
 
+    if isinstance(seed, RunRequest) and experimental:
+        seed = replace(seed, experimental=True)
     if isinstance(seed, (RunRequest, ResolvedRunPlan)):
         return _run_declarative_request(
             seed,
@@ -234,6 +281,8 @@ def optimize(
         and Path(seed).expanduser().is_file()
     ):
         loaded_req = load_run_request(seed, allow_legacy=True)
+        if experimental:
+            loaded_req = replace(loaded_req, experimental=True)
         return _run_declarative_request(
             loaded_req,
             evaluate=evaluate,
@@ -314,6 +363,8 @@ def optimize(
         )
 
     base_v2_req = from_legacy_optimizer_config(opt_cfg)
+    if experimental:
+        base_v2_req = replace(base_v2_req, experimental=True)
     if base_v2_req.execution_mode is not ExecutionMode.LIVE or (
         opt_cfg.autoresearch is not None and opt_cfg.autoresearch.loopback
     ):
@@ -352,23 +403,24 @@ def optimize(
     )
 
     if opt_cfg.optimizer_type is OptimizerType.AUTORESEARCH:
-        from ..autoresearch.surface_bridge import run_sdk_autoresearch
+        # Execute exactly the plan `plan_run` validated (topology, Temper backend), never a
+        # separately-defaulted legacy runtime.
+        from ..autoresearch.plan_runner import run_plan_autoresearch
 
-        res = run_sdk_autoresearch(
-            opt_cfg=opt_cfg,
+        receipt, events = run_plan_autoresearch(
+            resolved_plan,
+            proposer=proposer,
+            evaluate=evaluate,
             seed_map=seed_map,
             seed_was_str=seed_was_str,
-            evaluate=evaluate,
             train=train,
             val=eff_val,
             heldout=heldout,
-            target=target,
-            proposer=proposer,
-            directory=run_dir,
-            on_event=on_event,
+            output_dir=run_dir,
             run_id=str(run_id),
+            on_event=on_event,
         )
-        return _attach_plan_and_receipt(res, resolved_plan)
+        return _result_from_plan_receipt(receipt, events, resolved_plan)
 
     resolved_daemon = daemon or default_daemon()
     daemon_available = _is_daemon_executable(resolved_daemon)
@@ -449,14 +501,13 @@ def optimize(
             proposer_model=proposer_model,
         )
         if resolved_origin is not None:
+            require_codex_sign_in(resolved_origin)
             upstream_origin = resolved_origin
             upstream_auth_env = resolved_auth_env
             loopback_proposer = None
         else:
             if proposer is None:
-                raise HillclimbError(
-                    "optimize requires `proposer_url`, `proposer_provider`, or a `proposer` callable"
-                )
+                raise proposer_required()
             loopback_proposer = _LoopbackProposerServer(
                 proposer_fn=proposer,
                 seed_map=seed_map,
@@ -468,11 +519,7 @@ def optimize(
 
         cap_micros = max(1, int(round(opt_cfg.stop.cap_usd * 1_000_000)))
         queue = opt_cfg.limits.to_queue_limits()
-        rollout_slots = max(1, int(queue["slots"]))
-        rollout_ceiling_micros = max(1, min(25_000, cap_micros // max(4, rollout_slots * 2)))
-        effect_ceiling_micros = max(
-            rollout_ceiling_micros, min(100_000, max(1, cap_micros // 4))
-        )
+        rollout_ceiling_micros, effect_ceiling_micros = derive_spend_ceilings(cap_micros, queue)
         effective_minibatch = max(1, min(len(train_tasks), opt_cfg.minibatch))
         iterations = opt_cfg.stop.step_bound()
         prompt_levers = tuple(effective_mask.mutable_levers or tuple(seed_map))

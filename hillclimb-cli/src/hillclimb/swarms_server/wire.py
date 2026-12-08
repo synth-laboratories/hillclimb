@@ -14,10 +14,13 @@ import re
 from secrets import randbits
 import time
 import tomllib
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 from uuid import UUID
 
 from ..launcher import ALGORITHM_CHOICES, OptimizerType, optimizer_type_for
+
+if TYPE_CHECKING:
+    from starlette.requests import Request
 
 __all__ = [
     "API_MAJOR",
@@ -50,6 +53,7 @@ __all__ = [
     "build_run_task_page",
     "build_run_wait",
     "build_version_info",
+    "gateway_owner_authorized",
     "decode_wire_id",
     "encode_wire_id",
     "format_decimal_usd",
@@ -139,6 +143,15 @@ def build_version_info() -> dict[str, Any]:
             "image_digest": "unpinned",
         },
     }
+
+
+def gateway_owner_authorized(
+    request: Request, *, no_auth: bool, owner_token_configured: bool
+) -> bool:
+    """Use the authenticated gateway owner or an explicitly private Unix socket."""
+    if no_auth:
+        return request.scope.get("client") is None
+    return owner_token_configured and getattr(request.state, "gateway_owner_authenticated", False) is True
 
 
 class SwarmsHttpError(Exception):

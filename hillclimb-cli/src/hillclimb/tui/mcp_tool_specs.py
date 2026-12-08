@@ -175,6 +175,7 @@ def build_tool_specs() -> tuple[dict[str, Any], ...]:
             "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh"]},
             "sandbox_backend": {"type": "string", "enum": ["local", "docker", "modal", "boat"]},
             "preflight": {"type": "boolean", "description": "Return the admission report without creating a local v2 or Cloud run."},
+            "experimental": {"type": "boolean", "description": "Opt in to an experimental algorithm (AR-single and AR-swarm in Hillclimb 0.3.0); without it they refuse with experimental_opt_in_required."},
             "research_task": {"type": "string", "description": "Published Cloud task ID for a profile that requires one."},
             "objective_metric": {
                 "type": "object", "description": "Cloud objective measured from authoritative rollout scores.",

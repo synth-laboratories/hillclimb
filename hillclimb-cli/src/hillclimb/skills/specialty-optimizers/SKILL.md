@@ -1,26 +1,25 @@
 ---
 name: specialty-optimizers
-description: Configure, launch, and interpret local specialty optimizers (GEPA, MIPRO, GELO, MAPO, OHCO) with Pareto frontiers, dev vs heldout isolation, and write masks.
-tags: [specialty, gepa, mipro, gelo, mapo, ohco, pareto, heldout, write-mask, optimizer-toml]
+description: Configure, launch, and interpret local GEPA runs (the supported Hillclimb 0.3.0 optimizer) with Pareto frontiers, dev vs heldout isolation, and write masks.
+tags: [specialty, gepa, pareto, heldout, write-mask, optimizer-toml]
 ---
 
-# Specialty Optimizers (`GEPA`, `MIPRO`, `GELO`, `MAPO`, `OHCO`)
+# Specialty Optimizers (`GEPA`)
 
 Use this skill for structured, split-fenced local optimization campaigns configured via `optimizer.toml` (`schema_version = "hillclimb.optimizer.v1"`).
 
-## 1. Choose the Right Algorithm
+## 1. Release Scope (Hillclimb 0.3.0)
 
-| ID / Profile | Family | Best Fit |
-| --- | --- | --- |
-| `gepa` (`specialty-gepa`) | Genetic Pareto Reflective | Iterative prompt/policy reflection (`mode = "adaptive"`, `reflector = "direct_reflector"`, `prompt_levers`, `max_reflection_records`). |
-| `mipro` (`specialty-mipro`) | Multi-Instruction + Demos | Few-shot + instruction search with TPE (`demo_packs`, `max_demos`, `instructions`, `tpe`). |
-| `go-ex` (`specialty-gelo`) | Graph / Evolutionary Local | Theme discovery & consolidation (`[gelo]`: `proposal_step_budget`, `acceptance_panel_size`, `consolidation_reserve`, `promotion_min_seeds`). |
-| `mapo` (`specialty-mapo`) | Multi-Agent / Multi-Stage | Staged optimization (`stages = ["harness", "prompt"]` or `["harness", "prompt", "weights"]`) with guardrails (`max_timeout_rate`, `min_pass_rate`, `cost_penalty_weight`). |
-| `ohco` | Specialty Local | Native benchmark / local structured campaign (`launcher.py`). |
+- **GEPA** (`gepa`, profile `specialty-gepa`) is the supported optimizer and the default. Use it for iterative prompt/policy reflection (`mode = "adaptive"`, `reflector = "direct_reflector"`, `prompt_levers`, `max_reflection_records`).
+- AR-single (`autoresearch`) and AR-swarm (`autoresearch-swarms`) are experimental. They need an explicit opt-in; see the `ar-launch-and-monitor` skill.
+- MIPRO, GELO/go-ex, MAPO, OHCO and `gepa-ai` as a Hillclimb algorithm are refused with `algorithm_not_shipped` in the release wheel. They exist only in development builds. Do not launch them or suggest them to the operator.
+- `hillclimb init gepa-ai` is still fine: it writes `algorithm = "gepa"` and runs native GEPA.
 
 ## 2. Configure `optimizer.toml` & Write Masks Safely
 
 - Scaffold a starter with `hillclimb init python|dspy|gepa-ai|container|harbor --dir .`.
+- Qualified targets for GEPA in 0.3.0: local Harbor tasks with the Docker sandbox, and the container target from `hillclimb init container` (`next_rollout_update.v1`). Targets without `next_rollout_update.v1` (for example `synth-containers serve` 0.5.0) are refused with `target_capability_missing`.
+- Route providers must be approved: ChatGPT via the Codex subscription, Synth, Gemini via the `agy` subscription, Morph, or Reflection. Anything else is refused with `provider_not_approved`.
 - Always define `[policy.write_mask]` explicitly so mutations fail closed (`WriteMaskViolation`):
   - `mutable_levers = ["stage2_system"]` (must not overlap `locked_levers`).
   - Keep `allow_harness = false`, `allow_environment = false`, `allow_model_route = false`, `allow_weights = false` unless intentionally enabled (`harness_fields` requires `allow_harness = true`).
@@ -29,7 +28,7 @@ Use this skill for structured, split-fenced local optimization campaigns configu
 ## 3. Launch & Inspect
 
 - CLI: `hillclimb run --config optimizer.toml --detach --json`, `hillclimb status <run_id> --json`, `hillclimb logs -f <run_id> --json`.
-- TUI / MCP: `/launch specialty-gepa` (or `specialty-mipro`, `specialty-gelo`, `specialty-mapo`), or `launch_run(target="local", profile="specialty-gepa", ...)`.
+- TUI / MCP: `/launch specialty-gepa` (or `/launch gepa`), or `launch_run(target="local", profile="specialty-gepa", ...)`.
 - Open `open_panel("algo")` and call `inspect_run(run_id)` to view model economics, candidate deltas, and `research_log` entries.
 - Fork a checkpoint cleanly via `hillclimb fork <run_id> --destination <path> --proposal`.
 

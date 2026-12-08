@@ -354,6 +354,7 @@ class SynthV1FleetDirectory:
         baseline_file_id: str | None = None,
         role_assignments: Mapping[str, Any] | None = None,
         launch_menu_revision: str | None = None,
+        experimental: bool = False,
     ) -> RunSummary:
         """POST /v1/runs on the local (default) or cloud synth-v1 endpoint."""
         use_cloud = target.strip().lower() == "cloud"
@@ -412,6 +413,7 @@ class SynthV1FleetDirectory:
                 profile, message, workers=workers, cap_usd=cap_usd, model=model,
                 workspace=workspace, suite=suite, reasoning_effort=reasoning_effort,
                 sandbox_backend=sandbox_backend, wall_time_seconds=wall_time_seconds, preset=preset,
+                experimental=experimental,
             )
         else:
             limits: dict[str, Any] = {
@@ -429,6 +431,8 @@ class SynthV1FleetDirectory:
             }
             if model:
                 payload["model"] = model
+            if experimental:
+                payload["experimental"] = True
         doc = self._post_launch_request(
             endpoint,
             http_client,
@@ -640,13 +644,14 @@ class SynthV1FleetDirectory:
         cap_usd: float = 5.0, model: Optional[str] = None, workspace: Optional[str] = None,
         suite: Optional[str] = None, reasoning_effort: Optional[str] = None,
         sandbox_backend: Optional[str] = None, wall_time_seconds: Optional[int] = None,
-        preset: Optional[str] = None,
+        preset: Optional[str] = None, experimental: bool = False,
     ) -> dict[str, Any]:
         """Dry-run the exact v2 local launch payload."""
         payload = build_local_v2_payload(
             profile, message, workers=workers, cap_usd=cap_usd, model=model,
             workspace=workspace, suite=suite, reasoning_effort=reasoning_effort,
             sandbox_backend=sandbox_backend, wall_time_seconds=wall_time_seconds, preset=preset,
+            experimental=experimental,
         )
         return self.preflight_local_request(payload)
 

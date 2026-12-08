@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -25,7 +26,9 @@ __all__ = [
     "configure_tui_file_logging",
     "ensure_hillclimb_null_handler",
     "format_diagnostic_fields",
+    "REDACTED",
     "redact_secrets",
+    "redact_secrets_counted",
     "resolve_tui_log_path",
     "restore_tui_file_logging",
     "sanitize_log_value",
@@ -34,24 +37,105 @@ __all__ = [
 TUI_LOG_MAX_BYTES = 10 * 1024 * 1024
 TUI_LOG_BACKUP_COUNT = 3
 
-_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}")
-_HEADER_SECRET_RE = re.compile(
-    r"(?i)\b(authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|secret)\s*([:=])\s*([^\s,;\"']+)"
-)
-_KNOWN_KEY_PREFIX_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9_-]{8,}|synth_[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,})"
-)
 _CONTROL_WS_RE = re.compile(r"[\r\n\t]+")
+
+# A port of `hillclimb_contracts::eval_diagnostics::redact_secrets`; both redactors are
+# checked against `protocols/hillclimb-contracts/tests/fixtures/redaction_vectors.json`.
+REDACTED = "[REDACTED]"
+_SECRET_KEYS = tuple(key.replace("-", "_") for key in (
+    "authorization", "x-api-key", "api_key", "api-key", "apikey", "access_token",
+    "access-token", "refresh_token", "refresh-token", "client_secret", "secret",
+    "password", "passwd", "token", "private_key", "access_key", "secret_key",
+))
+_SECRET_INFIXES = ("secret", "password", "passwd")
+_SECRET_PREFIXES = ("sk-", "sk_", "synth_", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "AKIA")
+_MIN_SECRET_TAIL = 8
+_ASCII_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_WORD = _ASCII_ALNUM | {"_", "-"}
+_TOKEN = _ASCII_ALNUM | set("._~+/=-")
+_VALUE_STOP = frozenset(",;\"'")
+
+
+def _run_end(text: str, start: int, pred: Callable[[str], bool]) -> int:
+    end = start
+    while end < len(text) and pred(text[end]):
+        end += 1
+    return end
+
+
+def _is_secret_key(lower: str) -> bool:
+    normalized = lower.replace("-", "_")
+    return any(normalized.endswith(key) for key in _SECRET_KEYS) or any(
+        infix in normalized for infix in _SECRET_INFIXES
+    )
+
+
+def redact_secrets_counted(text: str) -> tuple[str, int]:
+    """Redact bearer/basic credentials, `key: value` secrets and known key shapes.
+
+    Returns the cleaned text and the number of replacements; never truncates.
+    """
+    out: list[str] = []
+    count = 0
+    i = 0
+    n = len(text)
+    blank = lambda c: c in " \t"  # noqa: E731
+    value_char = lambda c: not c.isspace() and c not in _VALUE_STOP  # noqa: E731
+    while i < n:
+        at_boundary = i == 0 or text[i - 1] not in _WORD
+        if not at_boundary or text[i] not in _WORD:
+            out.append(text[i])
+            i += 1
+            continue
+        word_end = _run_end(text, i, _WORD.__contains__)
+        word = text[i:word_end]
+        if any(word.startswith(prefix) and len(word) >= len(prefix) + _MIN_SECRET_TAIL
+               for prefix in _SECRET_PREFIXES):
+            out.append(REDACTED)
+            count += 1
+            i = _run_end(text, i, _TOKEN.__contains__)
+            continue
+        lower = word.lower()
+        if lower in ("bearer", "basic"):
+            ws_end = _run_end(text, word_end, str.isspace)
+            tok_end = _run_end(text, ws_end, _TOKEN.__contains__)
+            if ws_end > word_end and tok_end - ws_end >= 6:
+                out.append(text[i:ws_end])
+                out.append(REDACTED)
+                count += 1
+                i = tok_end
+                continue
+        if _is_secret_key(lower):
+            j = word_end
+            if j < n and text[j] in "\"'":
+                j += 1
+            sep = _run_end(text, j, blank)
+            is_sep = sep < n and text[sep] in ":=" and (sep + 1 >= n or text[sep + 1] != "=")
+            if is_sep:
+                v = _run_end(text, sep + 1, blank)
+                if v < n and text[v] in "\"'":
+                    v += 1
+                v_end = _run_end(text, v, value_char)
+                value = text[v:v_end]
+                if value.lower() in ("bearer", "basic"):
+                    tok = _run_end(text, v_end, str.isspace)
+                    v_end = _run_end(text, tok, value_char)
+                if v_end > v and value != REDACTED:
+                    out.append(text[i:v])
+                    out.append(REDACTED)
+                    count += 1
+                    i = v_end
+                    continue
+        out.append(word)
+        i = word_end
+    return "".join(out), count
 
 
 def redact_secrets(text: str) -> str:
-    """Redact bearer tokens and API key shapes without truncating diagnostic causes."""
+    """Redact secrets without truncating diagnostic causes (see `redact_secrets_counted`)."""
     if not text:
         return ""
-    cleaned = _BEARER_RE.sub(r"\1[REDACTED]", text)
-    cleaned = _HEADER_SECRET_RE.sub(r"\1\2[REDACTED]", cleaned)
-    cleaned = _KNOWN_KEY_PREFIX_RE.sub("[REDACTED]", cleaned)
-    return cleaned
+    return redact_secrets_counted(text)[0]
 
 
 def sanitize_log_value(value: object) -> str:

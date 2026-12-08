@@ -25,16 +25,34 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     provider_auth.add_arguments(providers)
     inventory = providers.add_parser("providers", help="Print provider status as JSON")
     inventory.add_argument("--json", action="store_true", help="Emit the versioned provider inventory")
+    inventory.add_argument("--check-quota", action="store_true", help="Read Codex subscription quota")
+    catalog = providers.add_parser("catalog", help="Read the provider's current model listing")
+    catalog.add_argument("provider", choices=tuple(provider_auth.PROVIDERS))
+    catalog.add_argument("--env-file", type=Path, help="Read keys from this dotenv file first")
+    catalog.add_argument("--json", action="store_true")
+    turn = providers.add_parser("respond", help="Run a text turn through an ordered provider fleet")
+    turn.add_argument("--route", action="append", required=True, metavar="PROVIDER:MODEL")
+    turn.add_argument("--timeout-seconds", type=float, default=120)
+    turn.add_argument("--json", action="store_true")
+    turn.add_argument(
+        "--metered-fallback", action="store_true",
+        help="Let an unavailable subscription route fall back to a metered route",
+    )
     server = providers.add_parser("serve", help="Serve provider status on a local Unix socket")
     server.add_argument("--socket", type=Path, help="Socket in a private directory")
     for command in (inventory, server):
         command.add_argument("--env-file", type=Path, help="Read keys from this dotenv file first")
         command.add_argument("--devkit", type=Path, help="Override the ChatGPT DevKit checkout")
-    subscription = providers.add_parser("chatgpt-subscription", help="Run a text role with signed-in Codex")
-    turn = subscription.add_subparsers(dest="inference_command", required=True).add_parser("respond")
-    turn.add_argument("--model", required=True)
-    turn.add_argument("--timeout-seconds", type=float, default=120)
-    turn.add_argument("--json", action="store_true")
+    for route, cli in (("chatgpt", "Codex"), ("claude", "Claude Code"), ("gemini", "the Antigravity CLI (agy)")):
+        subscription = providers.add_parser(
+            f"{route}-subscription", help=f"Run a text role with {cli}",
+        )
+        turn = subscription.add_subparsers(dest="inference_command", required=True).add_parser(
+            "respond", help="Read a prompt from stdin",
+        )
+        turn.add_argument("--model", required=True)
+        turn.add_argument("--timeout-seconds", type=float, default=120)
+        turn.add_argument("--json", action="store_true")
     chatgpt = providers.add_parser("chatgpt", help="Use a ChatGPT plan on this Mac")
     chatgpt.add_argument(
         "--devkit", type=Path, default=os.environ.get("HILLCLIMB_CHATGPT_DEVKIT", DEFAULT_DEVKIT),
@@ -55,6 +73,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def provider_status(
     *, project: Path | None = None, env_file: Path | None = None, devkit: Path | None = None,
+    check_quota: bool = False,
 ) -> dict:
     """Return local provider state without exposing credentials or account metadata."""
     if devkit is None:
@@ -85,29 +104,68 @@ def provider_status(
         "id": "chatgpt", "auth": "oauth", "logged_in": logged_in,
         "ready": ready, "state": state,
     })
+    project = Path.cwd() if project is None else project
+    routes = _subscription_routes(codex, project)
+    if check_quota and codex[1] is True:
+        _add_codex_quota(routes[0], project)
     return {
         "schema_version": "hillclimb.providers.v1",
         "providers": statuses,
-        "subscription_routes": _subscription_routes(codex),
+        "subscription_routes": routes,
     }
 
 
-def _subscription_routes(codex: tuple[str, bool | None, bool | None]) -> list[dict]:
-    state, signed_in, ready = codex
+def _add_codex_quota(route: dict, project: Path) -> None:
+    import asyncio
+    from dataclasses import asdict
+
+    from .codex_quota import read_codex_quota
+    from .subscription import SubscriptionError
+
+    try:
+        quota = asyncio.run(read_codex_quota(project=project))
+    except SubscriptionError as error:
+        route["quota_state"] = error.code
+        return
+    route["plan"] = quota.plan
+    route["quota_state"] = "observed" if quota.windows else "unknown"
+    route["quota_windows"] = [asdict(window) for window in quota.windows]
+    if quota.windows:
+        limiting = max(quota.windows, key=lambda window: window.used_percent)
+        route["quota_remaining"] = 100 - limiting.used_percent
+        route["quota_resets_at"] = limiting.resets_at
+
+
+def _subscription_routes(codex: tuple[str, bool | None, bool | None], project: Path) -> list[dict]:
+    from .subscription_options import read_subscription_options
+    from .agy_usage import AgyState, SignIn
+    from .subscription_vendors import agy_status, claude_status
+
+    options = read_subscription_options(project)
     capabilities = [
-        ("chatgpt-subscription", "codex", state, signed_in, ready,
-         "https://developers.openai.com/codex/noninteractive/"),
-        ("claude-subscription", "claude", "delegated_subscription_restricted", None, False,
+        ("chatgpt-subscription", "codex", (*codex, None), "codex login",
+         "https://openai.com/index/unlocking-the-codex-harness/"),
+        ("claude-subscription", "claude", claude_status(options), "claude auth login",
          "https://code.claude.com/docs/en/legal-and-compliance"),
-        ("gemini-subscription", "gemini", "delegated_terms_unverified", None, False,
-         "https://geminicli.com/docs/resources/tos-privacy/"),
     ]
-    return [{
+    rows = [{
         "id": name, "cli": cli, "installed": shutil.which(cli) is not None,
-        "state": status, "logged_in": login, "ready": available, "plan": None,
-        "quota_remaining": None, "quota_resets_at": None, "terms_url": terms,
-        "terms_checked_on": "2026-12-05",
-    } for name, cli, status, login, available, terms in capabilities]
+        "state": status, "logged_in": login, "ready": available, "plan": plan,
+        "status_cause": None, "quota_remaining": None, "quota_resets_at": None, "terms_url": terms,
+        "terms_checked_on": "2026-12-05", "login_command": setup,
+    } for name, cli, (status, login, available, plan), setup, terms in capabilities]
+    # Gemini runs only through the signed-in Antigravity CLI; `agy usage` reports quota.
+    agy = agy_status()
+    rows.append({
+        "id": "gemini-subscription", "cli": "agy", "installed": agy.state is not AgyState.NOT_INSTALLED,
+        "state": agy.state.value, "logged_in": agy.sign_in.to_wire(), "ready": agy.readiness.to_wire(),
+        "plan": "agy" if agy.sign_in is SignIn.SIGNED_IN else None,
+        "status_cause": agy.detail,
+        "quota_remaining": agy.quota_remaining, "quota_resets_at": agy.quota_resets_at,
+        "terms_url": None, "terms_checked_on": "2026-12-07",
+        "login_command": "agy (sign in with Google when prompted)",
+    })
+    return rows
 
 
 def _codex_subscription_status() -> tuple[str, bool | None, bool | None]:
@@ -159,19 +217,49 @@ def _chatgpt_status(devkit: Path, codex: tuple[str, bool | None, bool | None]) -
 
 
 def execute(arguments: argparse.Namespace) -> None:
-    if arguments.inference_provider == "chatgpt-subscription":
+    if arguments.inference_provider == "respond":
         import asyncio
+        from .provider_fleet import ProviderRoute, respond
+
+        routes = []
+        for selector in arguments.route:
+            provider, separator, model = selector.partition(":")
+            if not separator:
+                raise ValueError("An inference route must be formatted PROVIDER:MODEL")
+            routes.append(ProviderRoute(provider, model))
+        receipt = asyncio.run(respond(
+            routes, sys.stdin.read(262145), timeout_seconds=arguments.timeout_seconds,
+            work_dir=Path.cwd(), metered_fallback=arguments.metered_fallback,
+        ))
+        print(json.dumps(receipt) if arguments.json else receipt["text"])
+        return
+    if arguments.inference_provider in ("chatgpt-subscription", "claude-subscription", "gemini-subscription"):
+        import asyncio
+        from .provider_policy import require_approved
         from .subscription import respond
 
+        require_approved(arguments.inference_provider, site="inference subscription respond")
+
         receipt = asyncio.run(respond(sys.stdin.read(262145), model=arguments.model,
-                                      timeout_seconds=arguments.timeout_seconds, work_dir=Path.cwd()))
+                                      timeout_seconds=arguments.timeout_seconds, work_dir=Path.cwd(),
+                                      provider=arguments.inference_provider))
         print(json.dumps(receipt) if arguments.json else receipt["text"])
+        return
+    if arguments.inference_provider == "catalog":
+        from .provider_catalog import read_catalog
+
+        print(json.dumps(read_catalog(
+            arguments.provider, project=Path.cwd(), env_file=arguments.env_file,
+        ), indent=2))
         return
     if arguments.inference_provider in ("providers", "serve"):
         project = Path.cwd()
 
         def read_status() -> dict:
-            return provider_status(project=project, env_file=arguments.env_file, devkit=arguments.devkit)
+            return provider_status(
+                project=project, env_file=arguments.env_file, devkit=arguments.devkit,
+                check_quota=getattr(arguments, "check_quota", False),
+            )
 
         if arguments.inference_provider == "providers":
             print(json.dumps(read_status(), indent=2))

@@ -6,6 +6,7 @@ from enum import StrEnum
 
 from .. import launcher
 from .capabilities import McpToolName
+from .wire_ids import MAX_INLINE_OUTPUT_BYTES
 
 __all__ = [
     "SESSION_MCP_TOOL_NAMES",
@@ -112,6 +113,7 @@ def _tool_definitions(*, include_session_tools: bool = False) -> list[dict[str, 
                     "config_path": {"type": "string"},
                     "dry_run": {"type": "boolean"},
                     "algorithm": {"type": "string", "enum": list(launcher.ALGORITHM_CHOICES)},
+                    "experimental": {"type": "boolean"},
                     "random_seed": {"type": "integer", "minimum": 0},
                     "run_id": {"type": "string"},
                     "directory": {"type": "string"},
@@ -278,7 +280,10 @@ def _tool_definitions(*, include_session_tools: bool = False) -> list[dict[str, 
         },
         {
             "name": McpToolName.OUTPUT_READ.value,
-            "description": "List run output artifacts or read bounded UTF-8/base64 content for a specific output artifact.",
+            "description": (
+                "List run output artifacts (cursor/limit pages) or read one byte-offset page of an output "
+                "pinned to its size and SHA-256 revision; pass next_cursor or next_offset to continue."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -286,6 +291,10 @@ def _tool_definitions(*, include_session_tools: bool = False) -> list[dict[str, 
                     "output_id": {"type": "string"},
                     "name": {"type": "string"},
                     "directory": {"type": "string"},
+                    "cursor": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    "limit_bytes": {"type": "integer", "minimum": 1, "maximum": MAX_INLINE_OUTPUT_BYTES},
                 },
                 "additionalProperties": False,
             },

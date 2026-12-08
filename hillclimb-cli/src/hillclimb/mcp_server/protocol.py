@@ -12,13 +12,29 @@ import threading
 from typing import Optional, TextIO
 from uuid import UUID
 
+import httpx
+
 from .. import launcher
 from ..client import HillclimbError, Run
 from ..logs import validate_daemon_url
+from ..operator_glyph import OperatorError
+from ..provider_policy import ProviderNotApproved
+from ..request.errors import RequestRefusalError
 from ..run_id_errors import InvalidRunIdError
+from ..typed_errors import typed_error_fields
 from .agent_slot import serve_agent_slot_stdio
-from .capabilities import MCP_PROTOCOL_VERSION, _SUPPORTED_PROTOCOL_VERSIONS
+from .capabilities import (
+    MCP_PROTOCOL_VERSION,
+    _SUPPORTED_PROTOCOL_VERSIONS,
+    package_version,
+    served_tool_definitions,
+)
+from .evidence import EvidenceRefusal
+from ..harbor_catalog import HarborDiscoveryError
+from .harbor_tools import harbor_refusal_document
 from .gateway import GatewayReader
+from .gateway_evidence import GATEWAY_EVIDENCE_TOOLS, GatewayEvidence
+from .operator_view import OPERATOR_VIEW_TOOLS, call_operator_view, operator_view_definitions
 from .schemas import _tool_definitions
 from .session import _JsonRpcError, _RunSession, _SessionWatcherMixin, _parse_resource_uri
 from .skills import (
@@ -49,6 +65,10 @@ class McpServer(_SessionWatcherMixin, _ToolsMixin):
         default_run_id: Optional[UUID] = None,
         default_directory: Optional[Path] = None,
         sessions_root: Optional[Path] = None,
+        operator_stream: Path | None = None,
+        enable_operator_tools: bool = False,
+        enable_operator_writes: bool = False,
+        gateway_transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._out = out
         self._write_lock = threading.Lock()
@@ -61,13 +81,23 @@ class McpServer(_SessionWatcherMixin, _ToolsMixin):
                 default_url, auth_token_env=auth_token_env
             )
         self._gateway: GatewayReader | None = None
+        self._gateway_evidence: GatewayEvidence | None = None
         if gateway_url is not None:
             if default_url is not None or default_run_id is not None or default_directory is not None:
                 raise ValueError("Gateway MCP takes run IDs in its tools and uses only --gateway-url")
             gateway_base, gateway_headers = validate_daemon_url(gateway_url, auth_token_env=auth_token_env)
-            self._gateway = GatewayReader(gateway_base, gateway_headers)
+            self._gateway = GatewayReader(gateway_base, gateway_headers, transport=gateway_transport)
+            self._gateway_evidence = GatewayEvidence(gateway_base, gateway_headers, transport=gateway_transport)
+        self._operator_stream = operator_stream
+        self._operator_tools = enable_operator_tools or enable_operator_writes or operator_stream is not None
+        self._operator_writes = enable_operator_writes
+        if self._operator_tools and (gateway_url is not None or default_url is not None):
+            raise OperatorError("operator_local_only", "Glyph operator tools require local stdio MCP")
+        if self._operator_writes and operator_stream is not None:
+            raise OperatorError("glyph_stream_read_only", "A Glyph recording cannot be opened with --operator-write")
         self._auth_token_env = auth_token_env
         self._runs: dict[str, _RunSession] = {}
+        self._scope_run_id: Optional[str] = str(default_run_id) if default_run_id is not None else None
         self._sessions_root = sessions_root
         self._subscriptions: set[str] = set()
         self._closed = False
@@ -282,15 +312,18 @@ class McpServer(_SessionWatcherMixin, _ToolsMixin):
                     "prompts": {"listChanged": False},
                     "logging": {},
                 },
-                "serverInfo": {"name": "hillclimb-mcp", "version": "0.2.2"},
+                "serverInfo": {"name": "hillclimb-mcp", "version": package_version()},
                 "instructions": MCP_SERVER_INSTRUCTIONS,
             }
         if method == "ping":
             return {}
         if method == "tools/list":
             if self._gateway is not None:
-                return {"tools": self._gateway.definitions(_tool_definitions())}
-            return {"tools": _tool_definitions(include_session_tools=True)}
+                return {"tools": [*self._gateway.definitions(_tool_definitions()), *GatewayEvidence.definitions()]}
+            definitions = served_tool_definitions()
+            if self._operator_tools:
+                definitions.extend(operator_view_definitions(allow_writes=self._operator_writes))
+            return {"tools": definitions}
         if method == "tools/call":
             name = params.get("name")
             if not isinstance(name, str) or not name:
@@ -305,12 +338,53 @@ class McpServer(_SessionWatcherMixin, _ToolsMixin):
             raw_meta = params.get("_meta")
             meta = raw_meta if isinstance(raw_meta, Mapping) else {}
             try:
-                if self._gateway is not None:
+                if self._gateway_evidence is not None and name in GATEWAY_EVIDENCE_TOOLS:
+                    payload = self._gateway_evidence.call(name, arguments)
+                elif self._gateway is not None:
                     payload = self._gateway.call(name, arguments)
+                elif name in OPERATOR_VIEW_TOOLS:
+                    if not self._operator_tools:
+                        raise _JsonRpcError(-32602, f"Unknown tool: {name}")
+                    payload = call_operator_view(
+                        name, arguments, stream=self._operator_stream, allow_writes=self._operator_writes
+                    )
                 else:
                     payload = self._call_tool(name, arguments, meta=meta)
+            except OperatorError as error:
+                from ..operator_transport import operator_error_document
+
+                result = {
+                    "code": error.code, "error": str(error), "exit_code": error.exit_code,
+                    "operator_error": operator_error_document(name.removeprefix("hillclimb_"), error),
+                }
+                return {
+                    "content": [{"type": "text", "text": json.dumps(result)}],
+                    "structuredContent": result,
+                    "isError": True,
+                }
             except _JsonRpcError:
                 raise
+            except HarborDiscoveryError as error:
+                refusal = harbor_refusal_document(error)
+                return {
+                    "content": [{"type": "text", "text": json.dumps(refusal)}],
+                    "structuredContent": refusal,
+                    "isError": True,
+                }
+            except EvidenceRefusal as error:
+                refusal = error.to_dict()
+                return {
+                    "content": [{"type": "text", "text": json.dumps(refusal)}],
+                    "structuredContent": refusal,
+                    "isError": True,
+                }
+            except launcher.ReleaseAlgorithmRefusal as error:
+                result = {**typed_error_fields(error), "error": str(error)}
+                return {
+                    "content": [{"type": "text", "text": json.dumps(result)}],
+                    "structuredContent": result,
+                    "isError": True,
+                }
             except InvalidRunIdError as error:
                 typed = {"error": error.to_error()}
                 return {
@@ -318,9 +392,21 @@ class McpServer(_SessionWatcherMixin, _ToolsMixin):
                     "structuredContent": typed,
                     "isError": True,
                 }
-            except (HillclimbError, ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+            except (RequestRefusalError, ProviderNotApproved) as error:
+                # `error` keeps the pre-0.3.0 "code: message" text; the typed fields ride beside it.
+                text = str(error)
+                result = {**typed_error_fields(error),
+                          "error": text if text.startswith(f"{error.code}:") else f"{error.code}: {text}"}
                 return {
-                    "content": [{"type": "text", "text": json.dumps({"error": str(error)})}],
+                    "content": [{"type": "text", "text": json.dumps(result)}],
+                    "structuredContent": result,
+                    "isError": True,
+                }
+            except (HillclimbError, ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+                result = {**typed_error_fields(error), "error": str(error)}
+                return {
+                    "content": [{"type": "text", "text": json.dumps(result)}],
+                    "structuredContent": result,
                     "isError": True,
                 }
             return {
@@ -464,6 +550,9 @@ def serve_stdio(
     run_id: Optional[UUID] = None,
     directory: Optional[Path] = None,
     agent_slot: Optional[str] = None,
+    operator_stream: Path | None = None,
+    enable_operator_tools: bool = False,
+    enable_operator_writes: bool = False,
     inp: TextIO = sys.stdin,
     out: TextIO = sys.stdout,
 ) -> None:
@@ -471,6 +560,8 @@ def serve_stdio(
     if agent_slot is not None and agent_slot.strip():
         if gateway_url is not None:
             raise ValueError("--agent-slot and --gateway-url are mutually exclusive")
+        if enable_operator_tools or enable_operator_writes or operator_stream is not None:
+            raise OperatorError("operator_local_only", "Glyph operator tools require the local operator MCP profile")
         serve_agent_slot_stdio(agent_slot.strip(), inp=inp, out=out)
         return
     server = McpServer(
@@ -481,5 +572,8 @@ def serve_stdio(
         auth_token_env=auth_token_env,
         default_run_id=run_id,
         default_directory=directory,
+        operator_stream=operator_stream,
+        enable_operator_tools=enable_operator_tools,
+        enable_operator_writes=enable_operator_writes,
     )
     server.serve(inp=inp)

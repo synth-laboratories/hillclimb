@@ -4,17 +4,48 @@ build-backend = "hatchling.build"
 
 [project]
 name = "synth-hillclimb"
-version = "0.2.2"
+version = "0.3.0"
 description = "Rust-first prompt, context, skill, and agent harness optimization engine CLI and SDK"
 readme = {content-type = "text/markdown", text = """
 # Hillclimb
 
 Hillclimb provides a Python CLI and SDK for optimizing policies with GEPA.
-The v0.2.2 platform wheels bundle the native campaign daemon. Install with
-`uv tool install synth-hillclimb==0.2.2` and inspect the installed algorithm
-with `hillclimb algorithms --json`.
+GEPA is the supported optimizer and the default. AR-single and AR-swarm are
+experimental: pass `--experimental` (or `experimental = true` in the request)
+to opt in. There is no efficacy claim for AR in 0.3.0.
+
+Install with `uv tool install 'synth-hillclimb[all]==0.3.0'`. The platform
+wheels bundle the native campaign daemon. The `all` extra adds the MCP server,
+the TUI, and the local callback server. Inspect the installed algorithms with
+`hillclimb algorithms --json`.
+
+Routes may use only approved providers: ChatGPT via the Codex subscription,
+Synth, Gemini, Morph, and Reflection. Other providers are refused with
+`provider_not_approved`.
+
+The `dspy` extra installs only the local callback server used by
+`hillclimb.compat.dspy`. Install `dspy` yourself.
+
+Documentation: [README](https://github.com/synth-laboratories/hillclimb-beta#readme),
+[CLI](https://github.com/synth-laboratories/hillclimb-beta/blob/main/CLI.md),
+[SDK](https://github.com/synth-laboratories/hillclimb-beta/blob/main/SDK.md),
+[MCP](https://github.com/synth-laboratories/hillclimb-beta/blob/main/MCP.md),
+[Changelog](https://github.com/synth-laboratories/hillclimb-beta/blob/main/CHANGELOG.md).
 """}
 license = "Apache-2.0"
+authors = [{ name = "Synth Laboratories" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28,<1",
@@ -41,9 +72,19 @@ server = [
     "fastapi>=0.115,<1",
     "uvicorn>=0.30,<1",
 ]
-all = [
-    "synth-hillclimb[tui,dspy,mcp,swarms,server]",
+project = [
+    "synth-glyph>=0.0.1,<0.1",
 ]
+all = [
+    "synth-hillclimb[tui,dspy,mcp,swarms,server,project]",
+]
+
+[project.urls]
+Homepage = "https://github.com/synth-laboratories/hillclimb-beta"
+Documentation = "https://github.com/synth-laboratories/hillclimb-beta#readme"
+Source = "https://github.com/synth-laboratories/hillclimb-beta"
+Issues = "https://github.com/synth-laboratories/hillclimb-beta/issues"
+Changelog = "https://github.com/synth-laboratories/hillclimb-beta/blob/main/CHANGELOG.md"
 
 [project.scripts]
 hillclimb = "hillclimb.cli:main"
@@ -64,3 +105,6 @@ cache-keys = [
     { file = "src/hillclimb/panel_streams/browser.*" },
 ]
 
+[tool.pytest.ini_options]
+# `benchmarks` (repo-root package) is imported by topology/eval tests.
+pythonpath = [".."]

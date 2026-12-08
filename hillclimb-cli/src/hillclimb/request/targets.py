@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Optional
 
 from .enums import TargetKind
+from ..target_identity import TargetPins
 from .errors import RequestRefusalError
 
 __all__ = [
@@ -68,9 +69,16 @@ class TargetSpec:
     tasks: Optional[Mapping[str, Mapping[str, object]]] = None
     seed_policy: Optional[Mapping[str, object]] = None
     seed_harness: Optional[Mapping[str, str]] = None
+    pins: Optional[TargetPins] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "kind", TargetKind(self.kind))
+        if self.pins is not None and self.kind not in (TargetKind.HARBOR, TargetKind.CONTAINER):
+            raise RequestRefusalError(
+                "affordances.target.pins requires a harbor or container target",
+                code="invalid_target_spec",
+                field="affordances.target.pins",
+            )
         if self.seed_harness is not None:
             if self.kind is not TargetKind.CONTAINER or not isinstance(self.seed_harness, Mapping):
                 raise RequestRefusalError(
@@ -139,6 +147,7 @@ def normalize_target_spec(target: object) -> TargetSpec:
             seed_policy=dict(getattr(target, "seed_policy"))
             if getattr(target, "seed_policy", None)
             else None,
+            pins=getattr(target, "pins", None),
         )
     if cls_name == "HarborTarget" and hasattr(target, "workspace"):
         return TargetSpec(
@@ -146,6 +155,7 @@ def normalize_target_spec(target: object) -> TargetSpec:
             workspace=str(getattr(target, "workspace")),
             timeout_seconds=int(getattr(target, "timeout_seconds", 120)),
             tasks=dict(getattr(target, "tasks", {})) or None,
+            pins=getattr(target, "pins", None),
         )
     raise RequestRefusalError(
         f"Unsupported target type {type(target).__name__}; expected TargetSpec, CallbackTarget, "

@@ -17,6 +17,7 @@ from ..autoresearch.plan_runner import build_plan_target_adapter
 from ..autoresearch.target import CallbackTargetAdapter
 from ..autoresearch.topologies import AgentSlot
 from ..client import HillclimbError
+from ..target_admission import require_container_target_capabilities
 from ..objective_measurements import ObjectiveMeasurement
 from ..sdk import _common as _sdk_common
 from ..sdk import loopback as _sdk_loopback
@@ -87,8 +88,11 @@ def _execute_specialty_plan(
     if daemon_plan.execution_mode is not _req.ExecutionMode.LOOPBACK:
         if not daemon_ok:
             raise HillclimbError(f"hillclimb-daemon binary not found at {daemon_bin!r}")
+        payload = _cfg_toml.compile_plan_to_daemon_campaign(daemon_plan, run_id=camp_uuid)
+        # Refuse a container target that cannot serve a fresh rollout before the daemon books spend.
+        require_container_target_capabilities(payload)
         return _run_daemon_specialty_loop(
-            payload=_cfg_toml.compile_plan_to_daemon_campaign(daemon_plan, run_id=camp_uuid), plan=daemon_plan,
+            payload=payload, plan=daemon_plan,
             canon_algo=canon_algo, seed_map=seed_map, daemon_bin=daemon_bin, camp_uuid=camp_uuid,
             run_dir=run_dir, store=store, emit_event=emit_event, run_id=run_id, live=live,
             publish_objective=publish_objective,
@@ -107,6 +111,7 @@ def _execute_specialty_plan(
             prop_srv = _sdk_loopback._LoopbackProposerServer(proposer_fn=None, seed_map=seed_map, write_mask=eff_mask, guidelines=opt_cfg.proposer)
             prop_origin = _sdk_common._serve_fastapi(prop_srv.build_app(), stack)
             payload = _cfg_toml.compile_plan_to_daemon_campaign(daemon_plan, run_id=camp_uuid, proposer_url=prop_origin, proposer_provider="loopback")
+            require_container_target_capabilities(payload)
             return _run_daemon_specialty_loop(
                 payload=payload, plan=daemon_plan, canon_algo=canon_algo, seed_map=seed_map,
                 daemon_bin=daemon_bin, camp_uuid=camp_uuid, run_dir=run_dir, store=store,

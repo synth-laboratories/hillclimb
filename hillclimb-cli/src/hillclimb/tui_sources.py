@@ -11,7 +11,7 @@ Cloud Swarms (SynthV1RunSource) plugs into the same RunSource Protocol and Fleet
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 import os
 import re
@@ -67,12 +67,14 @@ __all__ = [
     "LocalSnapshotRunSource",
     "LocalUdsRunSource",
     "MultiSourceFleetManager",
+    "ResearchLogPage",
     "SourceCredentialResolver",
     "default_source_profiles",
     "default_sources_config_path",
     "load_source_profiles",
     "merge_source_profiles",
     "parse_local_observation",
+    "read_research_log_page",
     "resolve_profile_auth_token",
 ]
 
@@ -183,19 +185,45 @@ def _extract_inbox(edits: Mapping[str, Any]) -> tuple[CommandReceipt, ...]:
     return tuple(receipts)
 
 
-def _read_research_log(
+@dataclass(frozen=True)
+class ResearchLogPage:
+    """One line-cursor page of `research_log.jsonl` parsed into `ResearchLogNode`s.
+
+    `lines[i]` is the 1-based file line of `nodes[i]`; `next_line` is the 0-based line
+    index to resume from, or `None` once the end of the file was reached.
+    """
+
+    nodes: tuple[ResearchLogNode, ...]
+    lines: tuple[int, ...]
+    availability: FieldAvailability
+    next_line: Optional[int]
+
+
+def read_research_log_page(
     run_directory: Optional[Path],
-) -> tuple[tuple[ResearchLogNode, ...], FieldAvailability]:
+    *,
+    start_line: int = 0,
+    max_lines: int = MAX_RESEARCH_LOG_NODES,
+) -> ResearchLogPage:
+    """Parse at most `max_lines` raw lines of a run's research log starting at `start_line`."""
+    if start_line < 0 or max_lines < 1:
+        raise ValueError(f"start_line must be >= 0 and max_lines >= 1, got {start_line}, {max_lines}")
     if run_directory is None:
-        return (), FieldAvailability.UNAVAILABLE
+        return ResearchLogPage((), (), FieldAvailability.UNAVAILABLE, None)
     log_path = run_directory / "research_log.jsonl"
     if not log_path.is_file():
-        return (), FieldAvailability.UNAVAILABLE
+        return ResearchLogPage((), (), FieldAvailability.UNAVAILABLE, None)
     nodes: list[ResearchLogNode] = []
+    node_lines: list[int] = []
+    next_line: Optional[int] = None
+    stop_at = start_line + max_lines
     try:
         with log_path.open("r", encoding="utf-8", errors="replace") as handle:
             for idx, raw_line in enumerate(handle):
-                if idx >= MAX_RESEARCH_LOG_NODES:
+                if idx < start_line:
+                    continue
+                if idx >= stop_at:
+                    next_line = idx
                     break
                 text = raw_line.strip()
                 if not text:
@@ -229,9 +257,17 @@ def _read_research_log(
                         worker_id=str(entry["worker_id"]) if entry.get("worker_id") else None,
                     )
                 )
+                node_lines.append(idx + 1)
     except OSError:
-        return (), FieldAvailability.STALE
-    return tuple(nodes), FieldAvailability.AVAILABLE
+        return ResearchLogPage((), (), FieldAvailability.STALE, None)
+    return ResearchLogPage(tuple(nodes), tuple(node_lines), FieldAvailability.AVAILABLE, next_line)
+
+
+def _read_research_log(
+    run_directory: Optional[Path],
+) -> tuple[tuple[ResearchLogNode, ...], FieldAvailability]:
+    page = read_research_log_page(run_directory)
+    return page.nodes, page.availability
 
 
 def _read_events_tail(run_directory: Optional[Path]) -> tuple[EventEntry, ...]:

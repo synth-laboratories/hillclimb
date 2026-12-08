@@ -8,7 +8,7 @@ import json
 from typing import Any
 
 from .. import provider_auth
-from ..launcher import ALGORITHM_CHOICES, GEPA_RELEASE, OptimizerType, optimizer_type_for
+from ..launcher import ALGORITHM_CHOICES, GEPA_RELEASE, RELEASE_BUILD, OptimizerType, optimizer_type_for
 from ..model_context import (
     CODEX_TERRA_CONTEXT_WINDOW,
     MORPH_FLASH_CONTEXT_WINDOW,
@@ -26,7 +26,8 @@ __all__ = [
     "optimizer_type_for_name",
 ]
 
-DEFAULT_LOCAL_PROFILE = "specialty-gepa" if GEPA_RELEASE else "swarms-v2"
+# Release builds default to GEPA, the supported algorithm; AR profiles are experimental opt-ins.
+DEFAULT_LOCAL_PROFILE = "specialty-gepa" if RELEASE_BUILD else "swarms-v2"
 
 _AUTORESEARCH_CATALOG_ALIASES = frozenset(
     {
@@ -177,6 +178,19 @@ if GEPA_RELEASE:
     LOCAL_PROFILES = tuple(
         {**profile, "default": True} for profile in LOCAL_PROFILES
         if profile["id"] == DEFAULT_LOCAL_PROFILE
+    )
+
+elif RELEASE_BUILD:
+    # Unshipped optimizers, plus wave topologies that do not run on the Temper machine.
+    unshipped = {
+        "gepa-ai", "mipro", "gelo", "mapo", "ohco",
+        "parallel-relay", "islands", "specialist-roles", "tournament-synth",
+    }
+    _FAMILY_SPECS = tuple(spec for spec in _FAMILY_SPECS if spec[0] not in unshipped)
+    LOCAL_PROFILES = tuple(
+        {**profile, "default": profile["id"] == DEFAULT_LOCAL_PROFILE}
+        for profile in LOCAL_PROFILES
+        if profile["id"].removeprefix("specialty-") not in unshipped
     )
 
 
@@ -450,6 +464,10 @@ def build_families_payload() -> dict[str, Any]:
             "optimizer_type": optimizer_type_for_name(fam_id),
             "research_binding": "hillclimb-local",
             "required_actor_types": list(actors),
+            **(
+                {"release_status": "experimental" if optimizer_type_for_name(fam_id) == "autoresearch" else "supported"}
+                if RELEASE_BUILD else {}
+            ),
         }
         for fam_id, version, summary, actors in _FAMILY_SPECS
     ]

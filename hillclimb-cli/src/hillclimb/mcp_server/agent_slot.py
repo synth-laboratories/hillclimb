@@ -20,7 +20,7 @@ from .agent_slot_schemas import (
     build_agent_slot_tool_schemas,
     execute_slot_temper_box_tool,
 )
-from .capabilities import _SUPPORTED_PROTOCOL_VERSIONS, MCP_PROTOCOL_VERSION
+from .capabilities import _SUPPORTED_PROTOCOL_VERSIONS, MCP_PROTOCOL_VERSION, package_version
 from .failures import _SEARCH_SPLITS, _inspect_ledger_failures
 from .index_host import INDEX_TOOL_NAMES, CoreIndexTransport, IndexHost, IndexToolError, IndexTransport
 from .index_ledger import INDEX_LEDGER_FILENAME, IndexLedger
@@ -685,7 +685,7 @@ class AgentSlotMcpServer:
                     "resources": {"subscribe": False, "listChanged": False},
                     "tools": {"listChanged": False},
                 },
-                "serverInfo": {"name": "hillclimb-agent-slot-mcp", "version": "0.2.2"},
+                "serverInfo": {"name": "hillclimb-agent-slot-mcp", "version": package_version()},
             }
         if method == "ping":
             return {}

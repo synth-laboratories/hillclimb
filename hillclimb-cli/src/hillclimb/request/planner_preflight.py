@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -13,6 +13,7 @@ from ..autoresearch.topologies import get_topology
 from ..config_toml.write_mask import WriteMaskConfig
 from ..program import LeverOperation, Program
 from .errors import Money, RefusalItem, RequestRefusalError
+from .model_routes import model_route_from_id
 from .pillars import (
     Affordances,
     AggregationMode,
@@ -462,6 +463,10 @@ def run_admission_preflight(
 
     domicile = con.domicile if con.domicile is not None else Domicile.UNRESTRICTED
     routing = con.routing
+    if routing and isinstance(routing.providers, AllowOnly):
+        violations.extend(
+            _unapproved_provider_violations(routing.providers.items, "constraints.routing.providers")
+        )
     if routing and isinstance(routing.models, AllowOnly):
         for m in routing.models.items:
             if _contains_forbidden_model(m):
@@ -484,6 +489,21 @@ def run_admission_preflight(
                 )
 
     catalog = tuple(available_models) if available_models is not None else DEFAULT_MODEL_CATALOG
+    if ov and ov.model_pool:
+        # Derive each pinned entry's provider exactly as the planner routes it
+        # (`model_route_from_id`): `chatgpt/` and `codex/` are the ChatGPT subscription; a
+        # bare id takes its catalog provider, or names none.
+        catalog_providers = {c.model_id: c.provider for c in catalog}
+        pool_providers = [
+            route.provider.lower()
+            for route in (
+                model_route_from_id(m, catalog_provider=catalog_providers.get(m)) for m in ov.model_pool
+            )
+            if route.provider
+        ]
+        violations.extend(
+            _unapproved_provider_violations(pool_providers, "execution_override.model_pool")
+        )
     domicile_filtered = [
         c
         for c in catalog
@@ -658,3 +678,30 @@ def run_admission_preflight(
         sandbox_backend=sandbox_backend,
         sources=sources,
     )
+
+
+def _unapproved_provider_violations(providers: Iterable[str], field: str) -> list[RefusalItem]:
+    """`provider_not_approved` items for each provider a release build cannot route to."""
+    from .. import launcher
+    from ..provider_policy import APPROVED_PROVIDERS, ProviderNotApproved, require_approved
+
+    if not launcher.RELEASE_BUILD:
+        return []
+    items: list[RefusalItem] = []
+    for provider in dict.fromkeys(providers):
+        try:
+            require_approved(provider, site=field)
+        except ProviderNotApproved:
+            items.append(
+                RefusalItem(
+                    code="provider_not_approved",
+                    field=field,
+                    message=(
+                        f"Provider {provider!r} is not approved in Hillclimb "
+                        f"{launcher.RELEASE_VERSION}; allowed: {', '.join(APPROVED_PROVIDERS)}"
+                        + (" (pool entries are provider/model, e.g. chatgpt/gpt-6-luna)"
+                           if field == "execution_override.model_pool" else "")
+                    ),
+                )
+            )
+    return items

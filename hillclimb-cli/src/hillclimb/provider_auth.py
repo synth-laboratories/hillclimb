@@ -63,14 +63,6 @@ PROVIDERS: dict[str, ProviderAuth] = {
         auth_scheme="x_api_key",
         default_base_url="https://api.anthropic.com/v1",
     ),
-    "gemini": ProviderAuth(
-        "GEMINI_API_KEY",
-        "https://aistudio.google.com/apikey",
-        "https://generativelanguage.googleapis.com/v1beta/models",
-        fallback_variables=("GOOGLE_API_KEY",),
-        auth_scheme="x_goog_api_key",
-        default_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-    ),
     "groq": ProviderAuth(
         "GROQ_API_KEY",
         "https://console.groq.com/keys",
@@ -162,6 +154,7 @@ def _dotenv_key(text: str, variable: str) -> str | None:
 
 def _resolve_single_var(
     variable: str, *, env_file: Path | None = None, project: Path | None = None,
+    project_only: bool = False,
 ) -> Credential | None:
     if key := _key(os.getenv(variable)):
         return Credential(key, "environment")
@@ -178,6 +171,9 @@ def _resolve_single_var(
     if project_env != env_file and project_env.is_file():
         if key := _dotenv_key(project_env.read_text(encoding="utf-8"), variable):
             return Credential(key, str(project_env))
+
+    if project_only:
+        return None
 
     if variable in ("SYNTH_API_KEY", "SHOAL_API_KEY"):
         configured_key_file = os.getenv("SYNTH_API_KEY_FILE", "").strip()
@@ -223,6 +219,19 @@ def _resolve_single_var(
                 raise ValueError("Morph CLI credential profile is invalid") from None
             if key:
                 return Credential(key, "Morph CLI active profile")
+    return None
+
+
+def resolve_project_key(
+    provider: ProviderAuth, *, project: Path, env_file: Path | None = None,
+) -> Credential | None:
+    """Resolve an explicitly configured API key without opening vendor CLI stores."""
+    for variable in (provider.variable, *provider.fallback_variables):
+        credential = _resolve_single_var(
+            variable, env_file=env_file, project=project, project_only=True,
+        )
+        if credential is not None:
+            return credential
     return None
 
 
@@ -335,11 +344,9 @@ def save_key(project: Path, variable: str, key: str) -> Path:
     return destination
 
 
-def _auth_headers(provider: ProviderAuth, credential: Credential) -> dict[str, str]:
+def auth_headers(provider: ProviderAuth, credential: Credential) -> dict[str, str]:
     if provider.auth_scheme == "x_api_key":
         return {"x-api-key": credential.key, "anthropic-version": "2023-06-01"}
-    if provider.auth_scheme == "x_goog_api_key":
-        return {"x-goog-api-key": credential.key}
     return {"Authorization": f"Bearer {credential.key}"}
 
 
@@ -355,7 +362,7 @@ def check_key(provider: ProviderAuth, credential: Credential) -> None:
     try:
         with httpx.Client(timeout=15, trust_env=False, follow_redirects=False) as client:
             response = client.get(
-                _resolve_check_url(provider), headers=_auth_headers(provider, credential)
+                _resolve_check_url(provider), headers=auth_headers(provider, credential)
             )
     except httpx.RequestError:
         raise ValueError("Provider credential check could not reach the service") from None

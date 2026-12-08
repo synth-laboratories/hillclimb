@@ -18,6 +18,8 @@ from ..client import Command, HillclimbError
 from ..run_results import RESULTS_SCHEMA, result_receipt
 from .failures import _preview_json_or_text, _read_cas_bytes
 from .session import _TERMINAL_STATUSES, _RunSession
+from .tools_evidence import _OperatorEvidenceMixin
+from .evidence import EvidenceRefusal, EvidenceRefusalCode, parse_offset_cursor, run_reference
 from .wire_ids import (
     MAX_INLINE_OUTPUT_BYTES,
     build_run_result_doc,
@@ -43,6 +45,8 @@ _OUTPUT_CANDIDATES: tuple[tuple[str, str], ...] = (
     ("messages.jsonl", "application/x-ndjson"),
     ("campaign.json", "application/json"),
 )
+_DEFAULT_OUTPUT_LIST_LIMIT = 50
+_MAX_OUTPUT_LIST_LIMIT = 100
 _ALLOWED_MESSAGE_KINDS = frozenset({"guidance", "directive", "reply"})
 
 
@@ -66,7 +70,7 @@ def _safe_run_dir(session: _RunSession, status: Mapping[str, object]) -> Optiona
     return Path(str(raw)) if isinstance(raw, str) and raw.strip() else None
 
 
-class _OperatorIoMixin:
+class _OperatorIoMixin(_OperatorEvidenceMixin):
     """List, wait, messaging, output reading, and settled result handlers for `McpServer`."""
 
     _state_lock: threading.Lock
@@ -393,13 +397,14 @@ class _OperatorIoMixin:
         )
 
     def _tool_run_output_read(self, arguments: Mapping[str, object]) -> dict[str, object]:
-        session = self._resolve_session(
+        session = self._scoped_session(
             run_id_value=arguments.get("run_id"),
             directory_value=arguments.get("directory"),
         )
         status = self._read_session_status(session)
         run_dir = _safe_run_dir(session, status)
         run_uuid = UUID(session.run_id)
+        wire_run = encode_wire_run_id(run_uuid)
 
         entries: list[tuple[dict[str, object], Path]] = []
         if run_dir is not None and run_dir.is_dir():
@@ -416,7 +421,7 @@ class _OperatorIoMixin:
                     (
                         {
                             "output_id": encode_wire_output_id(run_uuid, fname),
-                            "run_id": encode_wire_run_id(run_uuid),
+                            "run_id": wire_run,
                             "name": fname,
                             "media_type": media_type,
                             "bytes": size_b,
@@ -428,27 +433,88 @@ class _OperatorIoMixin:
         wanted_id = arguments.get("output_id")
         wanted_name = arguments.get("name")
         if wanted_id is None and wanted_name is None:
-            return {"items": [meta for meta, _ in entries]}
+            start = parse_offset_cursor(arguments.get("cursor"), run_uuid=run_uuid)
+            limit = arguments.get("limit", _DEFAULT_OUTPUT_LIST_LIMIT)
+            if type(limit) is not int or not 1 <= limit <= _MAX_OUTPUT_LIST_LIMIT:
+                raise ValueError(f"limit must be an integer between 1 and {_MAX_OUTPUT_LIST_LIMIT}")
+            page = [meta for meta, _ in entries[start : start + limit]]
+            has_more = start + limit < len(entries)
+            return {
+                "run": run_reference(run_uuid),
+                "items": page,
+                "next_cursor": str(start + len(page)) if has_more else None,
+                "has_more": has_more,
+            }
 
+        clean_id = str(wanted_id).strip() if wanted_id is not None else None
+        clean_name = str(wanted_name).strip() if wanted_name is not None else None
         for meta, fpath in entries:
-            if (wanted_id is not None and meta["output_id"] == str(wanted_id).strip()) or (
-                wanted_name is not None and meta["name"] == str(wanted_name).strip()
+            if (clean_id is not None and meta["output_id"] == clean_id) or (
+                clean_name is not None and meta["name"] == clean_name
             ):
-                raw_bytes = fpath.read_bytes()
-                truncated = len(raw_bytes) > MAX_INLINE_OUTPUT_BYTES
-                clipped = raw_bytes[:MAX_INLINE_OUTPUT_BYTES]
-                try:
-                    return {
-                        **meta,
-                        "encoding": "utf-8",
-                        "truncated": truncated,
-                        "text": clipped.decode("utf-8"),
-                    }
-                except UnicodeDecodeError:
-                    return {
-                        **meta,
-                        "encoding": "base64",
-                        "truncated": truncated,
-                        "base64": base64.b64encode(clipped).decode("ascii"),
-                    }
-        raise ValueError(f"output_not_found: {wanted_id or wanted_name}")
+                return _read_output_page(meta, fpath, arguments)
+
+        candidate_names = tuple(name for name, _ in _OUTPUT_CANDIDATES)
+        if clean_id is not None:
+            self._refuse_foreign_output(session, clean_id, candidate_names)
+        known = (clean_name in candidate_names) or any(
+            clean_id == encode_wire_output_id(run_uuid, name) for name in candidate_names
+        )
+        if known:
+            raise EvidenceRefusal(
+                EvidenceRefusalCode.OUTPUT_UNAVAILABLE,
+                f"output {clean_id or clean_name} has not been written for run {wire_run}",
+                "List outputs without output_id or name to see what is available now.",
+                wire_run,
+            )
+        raise EvidenceRefusal(
+            EvidenceRefusalCode.OUTPUT_NOT_FOUND,
+            f"run {wire_run} has no output {clean_id or clean_name}; available={[m['name'] for m, _ in entries]}",
+            "Pass an output_id or name returned by the output listing.",
+            wire_run,
+        )
+
+
+def _read_output_page(
+    meta: Mapping[str, object],
+    fpath: Path,
+    arguments: Mapping[str, object],
+) -> dict[str, object]:
+    """Read one byte-offset page of an output, pinned to the file's size and digest at read time."""
+    offset = arguments.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    limit_bytes = arguments.get("limit_bytes", MAX_INLINE_OUTPUT_BYTES)
+    if type(limit_bytes) is not int or not 1 <= limit_bytes <= MAX_INLINE_OUTPUT_BYTES:
+        raise ValueError(f"limit_bytes must be an integer between 1 and {MAX_INLINE_OUTPUT_BYTES}")
+    raw_bytes = fpath.read_bytes()
+    total = len(raw_bytes)
+    revision = {"bytes": total, "sha256": hashlib.sha256(raw_bytes).hexdigest()}
+    clipped = raw_bytes[offset : offset + limit_bytes]
+    page: dict[str, object] = {**meta, "offset": offset, "total_bytes": total, "revision": revision}
+    try:
+        text = _decode_utf8_prefix(clipped, at_end=offset + len(clipped) >= total)
+    except UnicodeDecodeError:
+        text = None
+    if text is not None and (text or not clipped):
+        consumed = len(text.encode("utf-8"))
+        page.update({"encoding": "utf-8", "text": text})
+    else:
+        consumed = len(clipped)
+        page.update({"encoding": "base64", "base64": base64.b64encode(clipped).decode("ascii")})
+    end = offset + consumed
+    truncated = end < total
+    page.update({"truncated": truncated, "next_offset": end if truncated else None})
+    return page
+
+
+def _decode_utf8_prefix(chunk: bytes, *, at_end: bool) -> str:
+    """Decode `chunk`, dropping at most 3 trailing bytes of a character split by the page boundary."""
+    if at_end:
+        return chunk.decode("utf-8")
+    for trim in range(min(4, len(chunk))):
+        try:
+            return chunk[: len(chunk) - trim].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return chunk.decode("utf-8")

@@ -16,10 +16,11 @@ import time
 from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
+from ..autoresearch.temper_checkpoint import CHECKPOINT_FILE
 from ..research_work import BOARD_NAME, RESEARCH_EVENT, ResearchBoard, snapshot_view
 from ..autoresearch.sandboxes.docker_sb import recover_docker_leases
 from ..client import Client, HillclimbError
-from ..launcher import AlgorithmNotShipped, OptimizerType, algorithm_version, require_shipped_algorithm
+from ..launcher import OptimizerType, ReleaseAlgorithmRefusal, algorithm_version, require_shipped_algorithm
 from ..objectives import parse_objective_declaration
 from ..request import (
     DEFAULT_SANDBOX_BACKENDS,
@@ -139,7 +140,10 @@ class RunManager:
                         if settlement is not None:
                             self._observe_closeout(settlement)
                 for run_id in self.store.interrupted_executions():
-                    if not self._recover_native_execution(run_id, state_dir):
+                    if not (
+                        self._recover_native_execution(run_id, state_dir)
+                        or self._recover_temper_execution(run_id, state_dir)
+                    ):
                         self._mark_owner_unavailable(run_id, "Gateway restarted before execution closed")
                 self._recover_research_snapshots(state_dir)
             except BaseException:
@@ -474,6 +478,33 @@ class RunManager:
         self._start_worker(LiveRun(run_id=run_id), sandbox_id, is_loopback, resolved_plan)
         return snapshot
 
+    def _recover_temper_execution(self, run_id: str, state_dir: Path) -> bool:
+        """Resume an in-process Temper-path AR run from its last checkpoint."""
+        record = self.store.get_run(run_id)
+        run_dir = state_dir / "runs" / run_id
+        if record is None or not (run_dir / CHECKPOINT_FILE).is_file():
+            return False
+        v2_body = (record.get("config") or {}).get("run_request_v2")
+        if not isinstance(v2_body, Mapping):
+            return False
+        sandbox = self.store.list_sandboxes(run_id)
+        if len(sandbox) != 1:
+            return False
+        if not self.store.adopt_temper_execution(run_id, self._owner_id):
+            return False
+        live = LiveRun(run_id=run_id, resume_checkpoint=True)
+        if record["state"] in {"pausing", "paused"}:
+            live.pause_event.set()
+        if record["state"] == "cancelling":
+            live.stop_event.set()
+        is_loopback = str(v2_body.get("execution_mode", "")) in {"loopback", "synthetic"}
+        self._emit_event(
+            run_id, kind="run.execution_recovered",
+            payload={"backend": "temper", "recovery": "checkpoint"},
+        )
+        self._start_worker(live, str(sandbox[0]["sandbox_id"]), is_loopback, None)
+        return True
+
     def _recover_native_execution(self, run_id: str, state_dir: Path) -> bool:
         lease = self.store.native_daemon(run_id)
         record = self.store.get_run(run_id)
@@ -591,14 +622,17 @@ class RunManager:
             if target is not None and target.kind is TargetKind.HARBOR:
                 sandbox_order = ("docker", *(name for name in DEFAULT_SANDBOX_BACKENDS if name != "docker"))
             resolved_plan = plan_run(v2_req, available_sandboxes=sandbox_order)
-            require_shipped_algorithm(resolved_plan.algorithm)
+            require_shipped_algorithm(
+                resolved_plan.algorithm, experimental=resolved_plan.request.experimental
+            )
         except RequestRefusalError as refusal:
             raise SwarmsHttpError(
                 422,
                 code=refusal.code,
                 title="RunRequest validation refused",
                 detail=str(refusal),
-                extra={"violations": [item.to_dict() for item in refusal.violations]},
+                extra={"violations": [item.to_dict() for item in refusal.violations],
+                       "next_action": refusal.next_action},
             ) from refusal
 
         is_loopback = resolved_plan.execution_mode in (ExecutionMode.LOOPBACK, ExecutionMode.SYNTHETIC)
@@ -664,10 +698,16 @@ class RunManager:
                 return cached[0], cached[1], True
             try:
                 return self._launch_run_claimed(body, idempotency_key=idempotency_key, req_hash=req_hash)
-            except AlgorithmNotShipped as refusal:
+            except ReleaseAlgorithmRefusal as refusal:
                 raise SwarmsHttpError(
-                    422, code=refusal.code, title="Algorithm unavailable in this release",
+                    422, code=refusal.code,
+                    title=(
+                        "Experimental algorithm requires opt-in"
+                        if refusal.code == "experimental_opt_in_required"
+                        else "Algorithm unavailable in this release"
+                    ),
                     detail=str(refusal),
+                    extra={"next_action": refusal.next_action},
                 ) from refusal
 
     def _launch_run_claimed(
@@ -765,7 +805,7 @@ class RunManager:
             requested_model=body.get("model"),
             wall_time_seconds=wall_time,
         )
-        require_shipped_algorithm(algorithm)
+        require_shipped_algorithm(algorithm, experimental=body.get("experimental") is True)
         opt_type = optimizer_type_for_name(algorithm)
 
         run_uuid = new_uuid7()

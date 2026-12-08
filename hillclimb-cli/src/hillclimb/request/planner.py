@@ -15,8 +15,9 @@ from typing import Optional
 from ..autoresearch.sandboxes.placement import SandboxPlacement
 from ..autoresearch.topologies import TOPOLOGIES, get_topology
 from ..launcher import (
-    ALGORITHM_CHOICES, GEPA_RELEASE, AlgorithmNotShipped, OptimizerType,
+    ALGORITHM_CHOICES, GEPA_RELEASE, RELEASE_BUILD, OptimizerType, ReleaseAlgorithmRefusal,
     algorithm_version, canonical_algorithm, optimizer_type_for, require_shipped_algorithm,
+    require_temper_backend,
 )
 from ..program import Program
 from .errors import Money, RequestRefusalError
@@ -26,6 +27,7 @@ from .pillars import (
     Communication,
     Constraints,
     ExecutionMode,
+    ExecutionOverride,
     IsolationFloor,
     Limits,
     Posture,
@@ -47,6 +49,7 @@ from .plan_types import (
     RoleModelRoster,
     merge_run_requests,
 )
+from .model_routes import ModelRoute, RunModelRoutes, model_route_from_id, require_separation
 from .planner_preflight import run_admission_preflight
 from .skills import SkillBundle, SkillNamespace, resolve_skill_catalog
 
@@ -197,10 +200,11 @@ def plan_run(
         sources["optimizer_type"] = ResolutionSource.PROGRAM_DERIVED
         sources["engine_family"] = ResolutionSource.PROGRAM_DERIVED
         sources["algorithm"] = ResolutionSource.PROGRAM_DERIVED
-    elif not is_open_code or GEPA_RELEASE:
+    elif not is_open_code or GEPA_RELEASE or (RELEASE_BUILD and not eff_req.experimental):
+        # Release builds plan the supported algorithm unless the caller opted into experimental AR.
         optimizer_type = OptimizerType.SPECIALTY
         engine_family = optimizer_type.value
-        algorithm = "mipro" if (not GEPA_RELEASE and pre.posture is Posture.MAX_REWARD and budget_usd >= 5.0) else "gepa"
+        algorithm = "mipro" if (not RELEASE_BUILD and pre.posture is Posture.MAX_REWARD and budget_usd >= 5.0) else "gepa"
         topology = None
         topology_spec = None
         sources["optimizer_type"] = ResolutionSource.PLANNER_SELECTED
@@ -219,6 +223,9 @@ def plan_run(
             chosen_topo = "tournament-synth" if budget_usd >= 15.00 else "islands"
         else:
             chosen_topo = "agy-inspired"
+        if RELEASE_BUILD and chosen_topo not in ("single", "agy-inspired"):
+            # Release AR runs only on the Temper machine (AR-SINGLE or agy-inspired AR-SWARM).
+            chosen_topo = "agy-inspired"
         topo_inst = get_topology(chosen_topo if chosen_topo in TOPOLOGIES else "agy-inspired")
         topology = topo_inst.name
         topology_spec = topo_inst.provenance().spec_id
@@ -229,9 +236,15 @@ def plan_run(
         sources["topology"] = ResolutionSource.PLANNER_SELECTED
 
     try:
-        require_shipped_algorithm(algorithm)
-    except AlgorithmNotShipped as refusal:
-        raise RequestRefusalError(str(refusal), code=refusal.code, field="execution_override.algorithm") from refusal
+        require_shipped_algorithm(algorithm, experimental=eff_req.experimental)
+        if engine_family == "autoresearch":
+            require_temper_backend(algorithm, topology)
+    except ReleaseAlgorithmRefusal as refusal:
+        field_name = {
+            "experimental_opt_in_required": "experimental",
+            "topology_not_temper_backed": "execution_override.topology",
+        }.get(refusal.code, "execution_override.algorithm")
+        raise RequestRefusalError(str(refusal), code=refusal.code, field=field_name) from refusal
 
     sensor_p95_ms: Optional[int] = None
     if program is not None:
@@ -360,6 +373,16 @@ def plan_run(
             reasoning_effort=effort,
         )
         sources["role_models"] = ResolutionSource.PLANNER_SELECTED
+
+    model_routes = _resolve_model_routes(
+        roster,
+        ov,
+        catalog=tuple(available_models) if available_models is not None else DEFAULT_MODEL_CATALOG,
+    )
+    if model_routes.verifier_pinned:
+        roster = replace(roster, verifier_judge=model_routes.verifier.route_id)
+    if model_routes.is_request_pinned:
+        sources["model_routes"] = ResolutionSource.EXECUTION_OVERRIDE
 
     if ov and ov.sandbox_placement is not None:
         sp_ov = ov.sandbox_placement
@@ -538,9 +561,39 @@ def plan_run(
         field_sources=MappingProxyType(sources),
         rationale=rationale,
         request=eff_req,
+        model_routes=model_routes,
     )
     plan_digest = _sha256_canonical(provisional.to_body_dict())
     return replace(provisional, plan_digest_sha256=plan_digest)
 
 
 plan = plan_run
+
+
+def _resolve_model_routes(
+    roster: RoleModelRoster,
+    ov: Optional[ExecutionOverride],
+    *,
+    catalog: Sequence[ModelCandidate],
+) -> RunModelRoutes:
+    """Pin proposer, executor and verifier routes; refuse a verifier that is the executor."""
+    providers = {c.model_id: c.provider for c in catalog}
+
+    def derived(model_id: str) -> ModelRoute:
+        return model_route_from_id(model_id, catalog_provider=providers.get(model_id))
+
+    executor_spec = ov.executor_route if ov is not None else None
+    verifier_spec = ov.verifier_route if ov is not None else None
+    routes = RunModelRoutes(
+        proposer=tuple(derived(m) for m in roster.model_pool),
+        reasoning_effort=roster.reasoning_effort,
+        executor=executor_spec.resolve() if executor_spec is not None else None,
+        verifier=(
+            verifier_spec.resolve() if verifier_spec is not None else derived(roster.verifier_judge)
+        ),
+        separation_required=bool(ov is not None and ov.require_separate_verifier),
+        executor_pinned=executor_spec is not None,
+        verifier_pinned=verifier_spec is not None,
+    )
+    require_separation(routes)
+    return routes

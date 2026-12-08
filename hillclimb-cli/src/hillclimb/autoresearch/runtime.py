@@ -36,6 +36,8 @@ from .specialty_log import NullRunLog, SpecialtyRunLog
 from .target import (
     AutoresearchTarget,
     CallbackTargetAdapter,
+    ContainerTargetAdapter,
+    HarborTargetAdapter,
     TargetEvalResult,
     TargetEvalStatus,
     WorkspaceTargetAdapter,
@@ -96,6 +98,10 @@ def run_autoresearch(
     from ..sdk import OptimizationResult
 
     request.validate()
+    if request.role_models is not None:
+        from .role_roster import RoleRosterError
+
+        raise RoleRosterError("autoresearch.role_models requires a native campaign bound to a role gateway")
     if use_native_daemon:
         from .native_daemon_exec import run_request_via_native_daemon
 
@@ -223,6 +229,12 @@ def run_autoresearch(
         if on_event is not None:
             on_event(ev)
 
+    # Resolve the target's image/evaluator identity before any trial: a pin mismatch refuses here.
+    target_identity = (
+        target.run_identity_receipt()
+        if isinstance(target, (HarborTargetAdapter, ContainerTargetAdapter))
+        else None
+    )
     program_spec = target.describe_program()
     minimize = program_spec.objective_direction.strip().lower() == "minimize"
     active_scheduler = scheduler if scheduler is not None else VerificationScheduler()
@@ -753,6 +765,8 @@ def run_autoresearch(
         events_jsonl=events_jsonl,
         controller_provenance=ctrl_provenance,
     )
+    if target_identity is not None:
+        summary_doc["target_identity"] = target_identity
     (resolved_out / "summary.json").write_text(json.dumps(summary_doc, indent=2) + "\n", encoding="utf-8")
 
     if record_ledger or ledger_path is not None:

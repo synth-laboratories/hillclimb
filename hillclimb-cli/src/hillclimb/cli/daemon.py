@@ -6,7 +6,7 @@ import argparse
 import stat
 import time
 
-from ..client import Client, HillclimbError, Run
+from ..client import Client, HillclimbError, Run, RunNotFound
 from .follow import _result
 
 
@@ -24,6 +24,9 @@ def lifecycle(arguments: argparse.Namespace) -> int:
     run = Run.locate(arguments.run_id, arguments.directory)
     receipt = {"schema_version": "hillclimb.cli.daemon.v1", "run_id": str(run.run_id)}
     if not _socket_present(run):
+        if not run.directory.is_dir():
+            # No socket and no run directory: a mistyped ID must not read as a clean stop.
+            raise RunNotFound(run.run_id, run.directory)
         _result({**receipt, "daemon_state": "stopped"})
         return 0
     with Client(run) as client:

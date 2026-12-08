@@ -13,7 +13,9 @@ from ..config_toml._common import (
     _is_heldout_relative_path,
     _validate_relative_pattern,
 )
+from ..target_identity import TargetPinRefusal, TargetPins
 from .errors import RequestRefusalError
+from .model_routes import ModelRouteSpec
 from .parse_sections import (
     _opt_bool,
     _opt_enum,
@@ -87,6 +89,7 @@ def _parse_affordances(raw: object) -> Affordances:
                     "tasks",
                     "seed_policy",
                     "seed_harness",
+                    "pins",
                 }
             ),
             "affordances.target",
@@ -111,8 +114,17 @@ def _parse_affordances(raw: object) -> Affordances:
             if raw_seed is not None
             else None
         )
+        pins: Optional[TargetPins] = None
+        if tt.get("pins") is not None:
+            try:
+                pins = TargetPins.from_mapping(_require_table(tt["pins"], "affordances.target.pins"))
+            except TargetPinRefusal as error:
+                raise RequestRefusalError(
+                    error.message, code=error.pin_code.value, field="affordances.target.pins"
+                ) from error
         target_spec = TargetSpec(
             kind=kind,
+            pins=pins,
             workspace=_opt_str(tt, "workspace", "affordances.target"),
             base_url=_opt_str(tt, "base_url", "affordances.target"),
             namespace=_opt_str(tt, "namespace", "affordances.target"),
@@ -316,6 +328,9 @@ def _parse_execution_override(raw: object) -> ExecutionOverride:
                 "sandbox_placement",
                 "allow_topology_skill_override",
                 "controller_options",
+                "executor_route",
+                "verifier_route",
+                "require_separate_verifier",
             }
         ),
         "execution_override",
@@ -354,7 +369,25 @@ def _parse_execution_override(raw: object) -> ExecutionOverride:
             _opt_bool(tbl, "allow_topology_skill_override", "execution_override") or False
         ),
         controller_options=ctrl_opts,
+        executor_route=_opt_route(tbl, "executor_route"),
+        verifier_route=_opt_route(tbl, "verifier_route"),
+        require_separate_verifier=_opt_bool(tbl, "require_separate_verifier", "execution_override"),
     )
+
+
+def _opt_route(tbl: Mapping[str, object], key: str) -> Optional[ModelRouteSpec]:
+    if tbl.get(key) is None:
+        return None
+    where = f"execution_override.{key}"
+    rt = _require_table(tbl[key], where)
+    _reject_unknown(rt, frozenset({"provider", "model"}), where)
+    provider = _opt_str(rt, "provider", where)
+    model = _opt_str(rt, "model", where)
+    if provider is None or model is None:
+        raise RequestRefusalError(
+            f"{where} requires provider and model", code="invalid_field", field=where
+        )
+    return ModelRouteSpec(provider=provider, model=model)
 
 
 def run_request_from_mapping(
@@ -382,6 +415,7 @@ def run_request_from_mapping(
                 "affordances",
                 "communication",
                 "execution_override",
+                "experimental",
             }
         ),
         "request",
@@ -422,6 +456,7 @@ def run_request_from_mapping(
         execution_override=_parse_execution_override(tbl["execution_override"])
         if tbl.get("execution_override") is not None
         else None,
+        experimental=bool(_opt_bool(tbl, "experimental", "request")),
         source_path=source_path.resolve() if source_path is not None else None,
     )
 

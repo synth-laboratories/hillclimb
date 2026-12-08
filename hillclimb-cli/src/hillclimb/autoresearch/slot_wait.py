@@ -23,6 +23,8 @@ __all__ = [
     "SLOT_POLL_SECONDS",
     "SLOT_SPEND_GRACE_SECONDS",
     "AbandonedSpend",
+    "add_model_usage",
+    "new_model_usage_row",
     "abandon_pool",
     "bounded_close",
     "wait_for_slots",
@@ -93,7 +95,7 @@ class AbandonedSpend:
                 )
                 if est_usd is not None and (llm_f is None or est_usd > 0.0):
                     llm_f = est_usd
-        row = self.by_model.setdefault(model, {"calls": 0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "cost_usd": None})
+        row = self.by_model.setdefault(model, {"calls": 0, "input_tokens": None, "cached_tokens": None, "output_tokens": None, "cost_usd": None})
         row["calls"] += 1
         if llm_f is not None or compute_f is not None:
             self.saw_spend = True
@@ -104,18 +106,61 @@ class AbandonedSpend:
         if in_f is not None or out_f is not None:
             self.saw_tokens = True
             self.tokens += int(in_f or 0) + int(out_f or 0)
+        # Unreported token counts stay None (unknown), never 0.
         for key, val in (("input_tokens", in_f), ("cached_tokens", cached_f), ("output_tokens", out_f)):
-            row[key] += int(val or 0)
+            row[key] = _plus(row[key], int(val) if val is not None else None)
 
     def merge_model_usage(self, model_usage: dict[str, dict[str, Any]]) -> None:
         for model, row in self.by_model.items():
-            base = {"model": model, "calls": 0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cost_usd": None}
-            mu = model_usage.setdefault(model, base)
-            for key in ("calls", "input_tokens", "cached_tokens", "output_tokens"):
-                mu[key] += row[key]
-            mu["total_tokens"] += row["input_tokens"] + row["output_tokens"]
-            if row["cost_usd"] is not None:
-                mu["cost_usd"] = round(float(mu["cost_usd"] or 0.0) + row["cost_usd"], 6)
+            mu = model_usage.setdefault(model, new_model_usage_row(model))
+            # An abandoned slot with no reported charge has an unknown charge, never $0.
+            add_model_usage(
+                mu, calls=row["calls"], input_tokens=row["input_tokens"],
+                cached_tokens=row["cached_tokens"], output_tokens=row["output_tokens"],
+                cost_usd=row["cost_usd"], unpriced=row["cost_usd"] is None,
+            )
+
+
+def new_model_usage_row(model: str) -> dict[str, Any]:
+    """A per-model usage row; token fields and the cost stay None until observed."""
+    return {
+        "model": model, "calls": 0, "input_tokens": None, "cached_tokens": None,
+        "output_tokens": None, "total_tokens": None, "cost_usd": None,
+        "priced_cost_usd": None, "unpriced_calls": 0,
+    }
+
+
+def _plus(current: Any, value: int | None) -> Any:
+    return current if value is None else (current or 0) + value
+
+
+def add_model_usage(
+    row: dict[str, Any],
+    *,
+    calls: int,
+    input_tokens: int | None,
+    cached_tokens: int | None,
+    output_tokens: int | None,
+    cost_usd: float | None,
+    unpriced: bool,
+) -> None:
+    """Fold one or more calls into a usage row without turning unknowns into zeros.
+
+    `cost_usd` is the model's complete charge, so it is None once any call on the model
+    had no price (`unpriced_calls`); `priced_cost_usd` keeps the known part (a lower bound).
+    """
+    row["calls"] = int(row.get("calls") or 0) + calls
+    row["input_tokens"] = _plus(row.get("input_tokens"), input_tokens)
+    row["cached_tokens"] = _plus(row.get("cached_tokens"), cached_tokens)
+    row["output_tokens"] = _plus(row.get("output_tokens"), output_tokens)
+    if input_tokens is not None or output_tokens is not None:
+        row["total_tokens"] = _plus(row.get("total_tokens"), (input_tokens or 0) + (output_tokens or 0))
+    if cost_usd is not None:
+        row["priced_cost_usd"] = round(float(row.get("priced_cost_usd") or 0.0) + float(cost_usd), 6)
+    if unpriced:
+        row["unpriced_calls"] = int(row.get("unpriced_calls") or 0) + 1
+    priced = row.get("priced_cost_usd")
+    row["cost_usd"] = priced if priced is not None and not row.get("unpriced_calls") else None
 
 
 def wait_for_slots(
