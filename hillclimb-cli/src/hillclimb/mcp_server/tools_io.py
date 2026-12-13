@@ -12,10 +12,9 @@ import time
 from typing import Any, Optional
 from uuid import UUID, uuid4
 
-import zstandard
-
-from ..client import Command, HillclimbError
-from ..run_results import RESULTS_SCHEMA, result_receipt
+from ..client import Command, DaemonNotRunning, HillclimbError
+from ..run_results import ATTEMPTS_AFTER_ERROR, RESULTS_SCHEMA, is_attempt_cursor, result_receipt
+from ..settled_run import SettledRunSnapshot, read_settled_snapshot
 from .failures import _preview_json_or_text, _read_cas_bytes
 from .session import _TERMINAL_STATUSES, _RunSession
 from .tools_evidence import _OperatorEvidenceMixin
@@ -85,12 +84,71 @@ class _OperatorIoMixin(_OperatorEvidenceMixin):
     ) -> _RunSession:
         raise NotImplementedError
 
+    def _read_settled_session(self, session: _RunSession) -> Optional[SettledRunSnapshot]:
+        if session.base_url is not None:
+            return None
+        run_dir = session.directory or (session.run.directory if session.run is not None else None)
+        if run_dir is None:
+            return None
+        run_uuid = UUID(session.run_id)
+        settled = read_settled_snapshot(run_dir, run_uuid)
+        if settled is not None:
+            from ..proposer_guidance import (
+                attach_proposer_guidance_fields,
+                read_run_dir_proposer_guidance,
+            )
+
+            enriched_status = dict(settled.status)
+            attach_proposer_guidance_fields(
+                enriched_status,
+                sources=[settled.receipt, read_run_dir_proposer_guidance(run_dir)],
+            )
+            return SettledRunSnapshot(
+                run_id=settled.run_id,
+                directory=settled.directory,
+                status=enriched_status,
+                visuals=settled.visuals,
+                receipt=settled.receipt,
+            )
+        if (run_dir / "ledger.sqlite").is_file() or (run_dir / "fixture-summary.json").is_file():
+            res, code = result_receipt(run_dir, run_uuid, daemon=self._daemon)
+            if code == 0:
+                summary = res.get("summary")
+                if isinstance(summary, Mapping) and str(summary.get("status") or "") in _TERMINAL_STATUSES:
+                    status_doc = dict(summary)
+                    status_doc.setdefault("directory", str(run_dir))
+                    status_doc.setdefault("source", "local_ledger")
+                    visuals_doc: dict[str, Any] = {
+                        "core": {
+                            "summary_metrics": {
+                                "dev": summary.get("dev"),
+                                "heldout": summary.get("heldout"),
+                            }
+                        },
+                        "algo": {"selected_policy": res.get("champion")},
+                        "champion_policy_id": res.get("champion"),
+                    }
+                    return SettledRunSnapshot(
+                        run_id=run_uuid,
+                        directory=run_dir,
+                        status=status_doc,
+                        visuals=visuals_doc,
+                        receipt=None,
+                    )
+        return None
+
     def _read_session_status(self, session: _RunSession) -> dict[str, object]:
         if session.autoresearch_session is not None:
             status = dict(session.autoresearch_session.snapshot_status())
         else:
-            with session.open_client() as client:
-                status = dict(client.status())
+            try:
+                with session.open_client() as client:
+                    status = dict(client.status())
+            except DaemonNotRunning:
+                settled = self._read_settled_session(session)
+                if settled is None:
+                    raise
+                status = dict(settled.status)
         with session.lock:
             session.latest_status = status
         return status
@@ -289,13 +347,20 @@ class _OperatorIoMixin(_OperatorEvidenceMixin):
     def _champion_summary(self, session: _RunSession, status: Mapping[str, object]) -> dict[str, object]:
         if session.autoresearch_session is not None:
             return session.autoresearch_session.snapshot_champion()
-        with session.open_client() as client:
-            try:
-                visuals = dict(client.visuals())
-            except HillclimbError as error:
-                if "HTTP 404" not in str(error):
-                    raise
-                visuals = {}
+        settled: Optional[SettledRunSnapshot] = None
+        try:
+            with session.open_client() as client:
+                try:
+                    visuals = dict(client.visuals())
+                except HillclimbError as error:
+                    if "HTTP 404" not in str(error):
+                        raise
+                    visuals = {}
+        except DaemonNotRunning:
+            settled = self._read_settled_session(session)
+            if settled is None:
+                raise
+            visuals = dict(settled.visuals)
 
         core = visuals.get("core") if isinstance(visuals.get("core"), Mapping) else {}
         summary = core.get("summary_metrics") if isinstance(core.get("summary_metrics"), Mapping) else {}
@@ -320,6 +385,11 @@ class _OperatorIoMixin(_OperatorEvidenceMixin):
 
         is_completed = str(status.get("status", "")) == "completed"
         heldout_score = summary.get("heldout") if is_completed else None
+        if is_completed and heldout_score is None and status.get("heldout") is not None:
+            heldout_score = status.get("heldout")
+        val_score = summary.get("dev")
+        if val_score is None and status.get("best_score") is not None:
+            val_score = status.get("best_score")
         raw_spent = status.get("spent_micros")
         spent_usd: Optional[float] = (
             int(raw_spent) / 1_000_000.0
@@ -327,13 +397,15 @@ class _OperatorIoMixin(_OperatorEvidenceMixin):
             else None
         )
         policy_preview: Optional[object] = visuals.get("champion_policy")
+        if policy_preview is None and settled is not None and settled.receipt is not None:
+            policy_preview = settled.receipt.get("best_candidate")
         run_dir = _safe_run_dir(session, status)
         if policy_preview is None and run_dir is not None and isinstance(champion_id, str):
             digest = champion_id.removeprefix("sha256:")
             if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
                 try:
                     policy_preview = _preview_json_or_text(_read_cas_bytes(run_dir, digest))
-                except (OSError, ValueError, zstandard.ZstdError):
+                except (OSError, ValueError):
                     policy_preview = None
 
         return {
@@ -342,7 +414,7 @@ class _OperatorIoMixin(_OperatorEvidenceMixin):
             "status": status.get("status"),
             "champion_policy_id": champion_id,
             "is_frozen": status.get("frozen_policy") is not None,
-            "val_score": summary.get("dev"),
+            "val_score": val_score,
             "heldout_score": heldout_score,
             "spent_usd": spent_usd,
             "policy_preview": policy_preview,
@@ -360,7 +432,11 @@ class _OperatorIoMixin(_OperatorEvidenceMixin):
                 return {"schema_version": RESULTS_SCHEMA, "run_id": session.run_id,
                         "error": {"code": "projection_unavailable",
                                   "next_action": "Use --gateway-url for a gateway-owned run or --directory for a local run."}}
-            receipt, _ = result_receipt(session.run.directory, session.run.run_id, daemon=self._daemon)
+            after = arguments.get("attempts_after")
+            if after is not None and not is_attempt_cursor(after):
+                raise ValueError(ATTEMPTS_AFTER_ERROR)
+            receipt, _ = result_receipt(session.run.directory, session.run.run_id, daemon=self._daemon,
+                                        attempts_after=after)
             return receipt
         status = self._read_session_status(session)
         champion = self._champion_summary(session, status)
@@ -379,11 +455,15 @@ class _OperatorIoMixin(_OperatorEvidenceMixin):
                 if session.autoresearch_session is not None
                 else None
             )
-            receipt = (
+            receipt: Any = (
                 getattr(session.autoresearch_session, "receipt", None)
                 if session.autoresearch_session is not None
                 else None
             )
+        if receipt is None:
+            settled = self._read_settled_session(session)
+            if settled is not None and settled.receipt is not None:
+                receipt = settled.receipt
         return build_run_result_doc(
             UUID(session.run_id),
             status,

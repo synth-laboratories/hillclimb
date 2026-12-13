@@ -1,6 +1,6 @@
 """Native release inventory, per-algorithm release status, and the AR promotion gate.
 
-Hillclimb 0.3.0 ships GEPA as supported and AR-single/AR-swarm as opt-in
+The 0.3.0 and 0.3.1 profiles ship GEPA as supported and AR-single/AR-swarm as opt-in
 experimental modes backed by Temper Swarms (owner decision, 2026-12-07). The
 two-workload held-out gate below is the bar for promoting AR-SWARM to
 supported status; an experimental release does not require it.
@@ -19,6 +19,7 @@ __all__ = [
     "AR_GATE_BYTES_MAX",
     "AR_GATE_FILENAME",
     "EXPERIMENTAL",
+    "RELEASE_OPERATOR_PROFILES",
     "RELEASE_PROFILES",
     "RELEASE_STATUS",
     "RELEASE_TEMPER_BACKEND",
@@ -32,32 +33,36 @@ __all__ = [
 AR_GATE_FILENAME = "ar-swarm-qualification.json"
 SUPPORTED = "supported"
 EXPERIMENTAL = "experimental"
+_TEMPER_RELEASES = ("0.3.0", "0.3.1")
+_TEMPER_STATUS = {
+    "gepa": SUPPORTED,
+    "autoresearch": EXPERIMENTAL,
+    "autoresearch-swarms": EXPERIMENTAL,
+}
+RELEASE_OPERATOR_PROFILES = frozenset(_TEMPER_RELEASES)
 RELEASE_PROFILES = {
     "0.2.0": ("hillclimb-daemon/gepa-release", ("gepa",)),
-    "0.3.0": (
-        "hillclimb-daemon/ar-release",
-        ("gepa", "autoresearch", "autoresearch-swarms"),
-    ),
+    **{
+        version: ("hillclimb-daemon/ar-release", tuple(_TEMPER_STATUS))
+        for version in _TEMPER_RELEASES
+    },
 }
 # Per-release status of each shipped algorithm. Experimental algorithms
 # launch only with an explicit opt-in on every public surface.
 RELEASE_STATUS = {
     "0.2.0": {"gepa": SUPPORTED},
-    "0.3.0": {
-        "gepa": SUPPORTED,
-        "autoresearch": EXPERIMENTAL,
-        "autoresearch-swarms": EXPERIMENTAL,
-    },
+    **{version: dict(_TEMPER_STATUS) for version in _TEMPER_RELEASES},
 }
 # The Temper machine every experimental AR run executes on, pinned per release.
 # `source_sha256` is the exact `autoresearch/temper_machine.py` bytes; update it
 # only in a deliberate commit that re-qualifies AR.
 RELEASE_TEMPER_BACKEND = {
-    "0.3.0": {
+    version: {
         "family": "hillclimb.ar-swarm-runtime.v1",
         "definition_digest": "sha256:4b0c3bd9c3aec063e2fc962deb6d99e9702e335ec35c0045aa8b7f3f781a2be4",
-        "source_sha256": "95720a66126a5290f9835c55875c54ba969cf9ebbdb895d9490a6aa5bcf97bd2",
-    },
+        "source_sha256": "8a9ec8843af0b5f631ddc33df9a86f34a1adfe1c6d7a28c0b0ebd186c180fe73",
+    }
+    for version in _TEMPER_RELEASES
 }
 assert all(
     tuple(RELEASE_STATUS[version]) == algorithms
@@ -110,8 +115,7 @@ def release_status(version: str, algorithm: str) -> str | None:
 def validate_ar_swarm_qualification(path: Path, source_commit: str) -> str:
     """Validate the reviewed two-workload promotion gate and return its digest.
 
-    Required only to promote AR-SWARM to supported status, never for the
-    experimental 0.3.0 profile.
+    Required when promoting AR-SWARM to supported status.
     """
     with path.open("rb") as stream:
         content = stream.read(AR_GATE_BYTES_MAX + 1)

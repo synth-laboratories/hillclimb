@@ -17,6 +17,7 @@ from ._common import OptimizerConfigError
 from .algo_sections import GeloSectionConfig
 from .schema import OptimizerConfig
 from ..target_identity import ImageResolver
+from ..typed_errors import live_execution_required
 
 _CHATGPT_CODEX_ORIGIN = "https://chatgpt.com/backend-api/codex"
 
@@ -50,7 +51,7 @@ def require_live_campaign(document: Mapping[str, object]) -> None:
         or (isinstance(target, Mapping) and target.get("kind") == "synthetic")
         or (isinstance(autoresearch, Mapping) and autoresearch.get("loopback") is True)
     ):
-        raise ValueError("Only live execution is supported. Supply a live campaign config.")
+        raise live_execution_required("Only live execution is supported. Supply a live campaign config.")
 
 
 # The SDK's in-process proposer server (the caller's own function); not a model provider.
@@ -722,6 +723,39 @@ def compile_plan_to_daemon_campaign(
                 opts["optimizer_slots"] = max(1, workers - opts["explorer_slots"])
                 opts["slot_turns_enabled"] = True
                 campaign["algorithm_id"] = "autoresearch-swarms"
+            search_block["options"] = opts
+    elif campaign.get("algorithm_id") == "gepa":
+        from ..proposer_guidance import normalize_proposer_guidance
+
+        search_block = campaign.get("search")
+        if isinstance(search_block, dict):
+            opts = (
+                dict(search_block.get("options") or {})
+                if isinstance(search_block.get("options"), Mapping)
+                else {}
+            )
+            ov_opts = (
+                plan.request.execution_override.controller_options
+                if plan.request.execution_override is not None
+                and plan.request.execution_override.controller_options is not None
+                else None
+            )
+            if ov_opts is not None:
+                for key in ("mode", "prompt_lever", "prompt_levers"):
+                    if key in ov_opts and ov_opts[key] is not None:
+                        opts[key] = ov_opts[key]
+            pg_spec = normalize_proposer_guidance(
+                getattr(plan, "proposer_guidance", None),
+                allowed_levers=(
+                    list(opts["prompt_levers"])
+                    if isinstance(opts.get("prompt_levers"), Sequence)
+                    and not isinstance(opts.get("prompt_levers"), (str, bytes))
+                    and opts["prompt_levers"]
+                    else ([str(opts["prompt_lever"])] if isinstance(opts.get("prompt_lever"), str) else None)
+                ),
+            )
+            if pg_spec is not None:
+                opts["proposer_guidance"] = pg_spec.to_dict()
             search_block["options"] = opts
     from ..launcher import algorithm_release_status
 

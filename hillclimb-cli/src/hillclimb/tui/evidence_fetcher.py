@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -81,7 +82,9 @@ def _fetch_from_local_disk(
     attempt_dir: str,
     run_directory: Path | None,
 ) -> object | None:
-    base_dir = run_directory or Path.home() / ".hillclimb" / "swarms-server" / "runs" / run_id
+    configured_home = os.environ.get("HILLCLIMB_HOME", "").strip()
+    hillclimb_home = Path(configured_home).expanduser() if configured_home else Path.home() / ".hillclimb"
+    base_dir = run_directory or hillclimb_home / "swarms-server" / "runs" / run_id
     report_path = base_dir / "public-candidates" / slot_tag / attempt_dir / "summary.json"
     try:
         with report_path.open("rb") as stream:

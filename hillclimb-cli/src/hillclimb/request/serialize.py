@@ -348,6 +348,13 @@ def run_request_to_dict(request: RunRequest) -> dict[str, object]:
         if com_doc:
             doc["communication"] = com_doc
 
+    if request.proposer_guidance is not None:
+        from ..proposer_guidance import normalize_proposer_guidance
+
+        pg_spec = normalize_proposer_guidance(request.proposer_guidance)
+        if pg_spec is not None:
+            doc["proposer_guidance"] = pg_spec.to_dict()
+
     if request.execution_override is not None:
         ov = request.execution_override
         ov_doc = _prune_none(

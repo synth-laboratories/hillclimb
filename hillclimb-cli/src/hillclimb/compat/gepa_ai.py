@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+import inspect
 from pathlib import Path
-from typing import Any, Optional, Protocol, runtime_checkable
+from typing import Any, Optional, Protocol, get_type_hints, runtime_checkable
 
 import httpx
 
@@ -15,6 +16,7 @@ from ..config_toml import OptimizerConfig, WriteMaskConfig, load_optimizer_toml
 from ..removed_knobs import ROUND_KEYS, ROUNDS_REMOVED_MESSAGE
 from ..sdk import OptimizationResult
 from ..sdk import optimize as sdk_optimize
+from ..sdk.heldout import HeldoutStatus, copy_heldout_error
 
 __all__ = [
     "AdapterProtocol",
@@ -54,6 +56,43 @@ class GepaResult:
     stop_reason: str
     heldout_score: Optional[float]
     optimization_result: OptimizationResult
+    heldout_status: Optional[HeldoutStatus] = None
+    heldout_error: Optional[Mapping[str, Any]] = None
+    seed_heldout_score: Optional[float] = None
+
+
+def _adapt_reflection_lm(reflection_lm: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap callables whose first parameter is explicitly annotated ``str`` to receive prompt text.
+
+    Unannotated callables (e.g. ``lambda ctx: ...``) stay untouched to avoid colliding with
+    Hillclimb's ``(context: Mapping[str, Any])`` proposer signature or double-invoking on error.
+    """
+    try:
+        params = list(inspect.signature(reflection_lm).parameters.values())
+    except (TypeError, ValueError):
+        return reflection_lm
+    if not params or params[0].kind not in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        return reflection_lm
+    first = params[0]
+    hint: Any = first.annotation
+    if isinstance(hint, str):
+        try:
+            hint = get_type_hints(reflection_lm).get(first.name, hint)
+        except (TypeError, ValueError, NameError, AttributeError):
+            pass
+    if hint is not str and hint != "str":
+        return reflection_lm
+
+    def _prompt_proposer(context: Mapping[str, Any]) -> Any:
+        system = str(context.get("system") or "").strip()
+        user = str(context.get("user") or "").strip()
+        prompt = f"{system}\n\n{user}" if system and user else (user or system or str(context))
+        return reflection_lm(prompt)
+
+    return _prompt_proposer
 
 
 def _extract_feedback(output: Any, trajectory: Any = None) -> str:
@@ -134,18 +173,21 @@ def _build_target_url_evaluator(
         score = float(rew_payload["reward"])
         raw_cost = rew_payload.get("cost_micros")
         raw_tokens = rew_payload.get("tokens")
+        raw_diagnostics = rew_payload.get("diagnostics")
         tr = client.get(f"/rollouts/{rollout_id}/trace")
         feedback = ""
         if tr.is_success:
             events = tr.json().get("events") or []
             if events:
                 feedback = str(events[-1].get("payload", {}))
-        if raw_cost is not None or raw_tokens is not None:
+        if raw_cost is not None or raw_tokens is not None or raw_diagnostics is not None:
             result: dict[str, object] = {"score": score, "feedback": feedback}
             if raw_cost is not None:
                 result["cost_micros"] = int(raw_cost)
             if raw_tokens is not None:
                 result["tokens"] = int(raw_tokens)
+            if raw_diagnostics is not None:
+                result["diagnostics"] = raw_diagnostics
             return result
         return score, feedback
 
@@ -190,11 +232,16 @@ def optimize(
     if extra_options:
         unknown = ", ".join(sorted(extra_options))
         raise HillclimbError(f"Unsupported gepa_ai.optimize option(s): {unknown}")
-    if candidate_selection_strategy not in {"pareto", "current_best"}:
-        raise HillclimbError(
-            f"Unsupported candidate_selection_strategy {candidate_selection_strategy!r}; "
-            "expected 'pareto' or 'current_best'"
+    if candidate_selection_strategy != "pareto":
+        detail = (
+            "compat.gepa_ai.optimize does not support candidate_selection_strategy='current_best' "
+            "(hillclimb.sdk.optimize only exposes 'pareto')"
+            if candidate_selection_strategy == "current_best"
+            else f"Unsupported candidate_selection_strategy {candidate_selection_strategy!r}; expected 'pareto'"
         )
+        err = HillclimbError(detail)
+        err.code = "unsupported_candidate_selection_strategy"  # type: ignore[attr-defined]
+        raise err
     if task_lm is not None:
         raise HillclimbError(
             "compat.gepa_ai.optimize does not support standalone `task_lm`; "
@@ -223,7 +270,7 @@ def optimize(
         loaded_cfg = config
 
     custom_proposer: Optional[Callable[..., Any]] = (
-        reflection_lm if callable(reflection_lm) else None
+        _adapt_reflection_lm(reflection_lm) if callable(reflection_lm) else None
     )
     proposer_model = reflection_lm if isinstance(reflection_lm, str) else None
 
@@ -250,13 +297,15 @@ def optimize(
                 trajectory = trajectories[0] if trajectories else None
                 feedback = _extract_feedback(output, trajectory)
                 if isinstance(output, Mapping) and (
-                    "cost_micros" in output or "tokens" in output
+                    "cost_micros" in output or "tokens" in output or "diagnostics" in output
                 ):
                     payload: dict[str, object] = {"score": float(scores[0]), "feedback": feedback}
                     if output.get("cost_micros") is not None:
                         payload["cost_micros"] = int(output["cost_micros"])
                     if output.get("tokens") is not None:
                         payload["tokens"] = int(output["tokens"])
+                    if output.get("diagnostics") is not None:
+                        payload["diagnostics"] = output["diagnostics"]
                     return payload
                 return float(scores[0]), feedback
 
@@ -358,4 +407,7 @@ def optimize(
         stop_reason=result.stop_reason,
         heldout_score=result.heldout_score,
         optimization_result=result,
+        heldout_status=result.heldout_status,
+        heldout_error=copy_heldout_error(result.heldout_error),
+        seed_heldout_score=result.seed_heldout_score,
     )

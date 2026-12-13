@@ -43,21 +43,21 @@ STREAM_PANEL_TOOLS = (
     ),
     (
         "open_stream_panel",
-        "Open a committed panel in the embedded TUI, a Rex split or a browser.",
+        "Open a committed panel in the embedded TUI, a Rex split or an external browser.",
         {
             "panel_id": PANEL_ID,
             "surface": {"type": "string", "enum": ["embedded", "rex", "browser"]},
             "rex_client": {
                 "type": "string",
-                "description": "Optional Rex browser client.",
+                "description": "Optional Rex client for external browser launch.",
             },
         },
         ("panel_id",),
     ),
     (
         "capture_stream_panel",
-        "Capture a terminal view, including revision and selected evidence.",
-        {"panel_id": PANEL_ID},
+        "Capture a terminal view from the embedded TUI or a managed Rex pane.",
+        {"panel_id": PANEL_ID, "surface": {"type": "string", "enum": ["embedded", "rex"]}},
         ("panel_id",),
     ),
     (
@@ -98,7 +98,7 @@ class StreamPanelOperator:
 
     connection: StreamConnection
     open_panel: Callable[[str, str, str | None], dict[str, Any]]
-    capture_panel: Callable[[str], dict[str, Any]]
+    capture_panel: Callable[[str, str], dict[str, Any]]
     watch_run: Callable[[str, str], dict[str, Any]]
     temper_database: Path | None = None
     temper_inbox: Path | None = None
@@ -127,7 +127,10 @@ class StreamPanelOperator:
         if not isinstance(panel_id, str) or not panel_id.strip():
             raise ValueError(f"{name} requires a panel_id")
         if name == "capture_stream_panel":
-            return self.capture_panel(panel_id)
+            surface = arguments.get("surface", "embedded")
+            if surface not in ("embedded", "rex"):
+                raise ValueError("capture surface must be embedded or rex")
+            return self.capture_panel(panel_id, surface)
         if name == "open_stream_panel":
             surface = arguments.get("surface", "embedded")
             if surface not in ("embedded", "rex", "browser"):

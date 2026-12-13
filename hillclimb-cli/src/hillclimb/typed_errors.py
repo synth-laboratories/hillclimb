@@ -17,6 +17,7 @@ __all__ = [
     "RELEASE_REFUSAL_NEXT_ACTIONS",
     "ErrorCode",
     "TypedError",
+    "live_execution_required",
     "release_refusal_fields",
     "request_refusal_next_action",
     "typed_error",
@@ -37,8 +38,36 @@ class ErrorCode(StrEnum):
     RUN_NOT_FOUND = "run_not_found"
     DAEMON_NOT_RUNNING = "daemon_not_running"
     PROPOSER_REQUIRED = "proposer_required"
+    PROPOSER_SIGNATURE_INVALID = "proposer_signature_invalid"
+    TARGET_CAPABILITY_MISSING = "target_capability_missing"
+    AR_ATTACHMENT_REQUIRED = "ar_attachment_required"
+    AR_DOCKER_UNAVAILABLE = "ar_docker_unavailable"
+    AR_DOCKER_IMAGE_UNAVAILABLE = "ar_docker_image_unavailable"
+    AR_PROPOSER_GRANT_MISSING = "ar_proposer_grant_missing"
+    AR_RUN_DIRECTORY_EXISTS = "ar_run_directory_exists"
+    AR_BASELINE_FAILED = "ar_baseline_failed"
     INVALID_REQUEST = "invalid_request"
+    LIVE_EXECUTION_REQUIRED = "live_execution_required"
     OPERATION_UNAVAILABLE = "operation_unavailable"
+    IN_DOUBT = "in_doubt"
+
+
+_LIVE_EXECUTION_ERROR_TYPES: dict[type[Exception], type[Exception]] = {}
+
+
+def live_execution_required(message: str, exc_type: type[Exception] = ValueError) -> Exception:
+    """Return an ``exc_type`` instance tagged with ``code = 'live_execution_required'``."""
+    sub = _LIVE_EXECUTION_ERROR_TYPES.get(exc_type)
+    if sub is None:
+        sub = type(
+            f"LiveExecutionRequired{exc_type.__name__}",
+            (exc_type,),
+            {"code": ErrorCode.LIVE_EXECUTION_REQUIRED},
+        )
+        _LIVE_EXECUTION_ERROR_TYPES[exc_type] = sub
+    err = sub(message)
+    err.code = ErrorCode.LIVE_EXECUTION_REQUIRED  # type: ignore[attr-defined]
+    return err
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +132,35 @@ def request_refusal_next_action(error: RequestRefusalError, operation: str = "ru
             f"Use only approved providers ({', '.join(APPROVED_FAMILY_KEYS)}) in the field named in "
             "violations; see hillclimb providers --json."
         )
+    if ErrorCode.TARGET_CAPABILITY_MISSING in codes:
+        return (
+            "Choose a target with a live AR evaluator or use an optimizer that supports "
+            "this target."
+        )
+    if ErrorCode.AR_RUN_DIRECTORY_EXISTS in codes:
+        return "Use a fresh run ID and a directory that does not exist yet."
+    if ErrorCode.AR_ATTACHMENT_REQUIRED in codes:
+        return "Run the direct CLI in the foreground, or submit the Harbor task through hillclimb serve."
+    if ErrorCode.AR_DOCKER_IMAGE_UNAVAILABLE in codes:
+        return "Stage the exact Craftax task image in the active Docker context."
+    if ErrorCode.AR_DOCKER_UNAVAILABLE in codes:
+        return "Check the local Docker context and verify that docker info succeeds."
+    if ErrorCode.AR_PROPOSER_GRANT_MISSING in codes:
+        return "Provide a scoped grant for each configured worker model through the local environment."
+    if ErrorCode.PROPOSER_REQUIRED in codes and error.field == "execution_override.model_pool":
+        return "Pin an available Morph or Synth/Shoal model in execution_override.model_pool."
+    if ErrorCode.PROPOSER_REQUIRED in codes:
+        return "Supply an explicit proposer callable through the Hillclimb Python SDK."
+    if ErrorCode.PROPOSER_SIGNATURE_INVALID in codes:
+        return (
+            "Define the proposer as propose(slot, incumbent, state, step) or "
+            "propose(incumbent), then retry."
+        )
+    if any(code.startswith("proposer_guidance_") for code in codes):
+        return (
+            "Fix proposer_guidance (verify configured prompt levers, character limits, and "
+            "absence of reserved placeholders <curr_param>/<side_info>), then retry."
+        )
     return f"Fix the request field named in violations; see hillclimb {operation} --help."
 
 
@@ -130,7 +188,12 @@ def typed_error(error: BaseException) -> TypedError:
                           LaunchRefusal)):
         return TypedError(error.code, str(error), error.next_action, cause)
     if isinstance(error, DaemonExited):
-        if error.refusal is not None and error.code != "campaign_config_invalid":
+        if error.code.startswith("proposer_guidance_"):
+            action = (
+                "Fix proposer_guidance (verify configured prompt levers, character limits, and "
+                "absence of reserved placeholders <curr_param>/<side_info>), then retry."
+            )
+        elif error.refusal is not None and error.code != "campaign_config_invalid":
             action = str(release_refusal_fields(error.refusal)["next_action"])
         elif error.code == "campaign_config_invalid":
             action = "Fix the campaign field named in cause, then retry."
@@ -145,6 +208,13 @@ def typed_error(error: BaseException) -> TypedError:
     if isinstance(error, OperatorError):
         return TypedError(error.code, str(error), error.next_action
                           or "Review the request fields and the operator error message.", cause)
+    if getattr(error, "code", None) == ErrorCode.LIVE_EXECUTION_REQUIRED:
+        return TypedError(
+            ErrorCode.LIVE_EXECUTION_REQUIRED,
+            str(error),
+            "Set execution_mode='live' and remove loopback or synthetic settings before retrying.",
+            cause,
+        )
     if isinstance(error, ValueError):
         return TypedError(ErrorCode.INVALID_REQUEST, str(error),
                           "Check the arguments against the command's or tool's input schema.", cause)

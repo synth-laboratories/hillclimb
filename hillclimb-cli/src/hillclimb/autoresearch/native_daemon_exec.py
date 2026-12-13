@@ -26,6 +26,7 @@ from ..request.pillars import ExecutionMode
 from ..request.plan_types import ResolvedRunPlan
 from ..sdk import _common as _sdk_common
 from ..sdk.campaign import Campaign
+from ..sdk.heldout import copy_heldout_error
 from ..sdk.receipt import RunReceipt
 from ..swarms_server.daemon_event_stream import DaemonEventStream
 from ..swarms_server.specialty_daemon_runner import _stop_daemon_pid
@@ -117,6 +118,8 @@ def run_plan_via_native_daemon(
     is_tmp_sock = sock.parent != resolved_out and sock.name.startswith("hc-")
 
     payload = _cfg_toml.compile_plan_to_daemon_campaign(plan, run_id=camp_uuid)
+    if getattr(plan.request, "experimental", False):
+        payload["experimental"] = True
     quota_watch = None
     watch_codex_quota = False
     if project_id is not None:
@@ -137,32 +140,7 @@ def run_plan_via_native_daemon(
             rule["meter"] in {"subscription:codex:primary", "subscription:codex:secondary"}
             for rule in spend_policy["rules"]
         )
-    if payload.get("runtime") == "synthetic" and plan.execution_mode is not ExecutionMode.LIVE:
-        camp = Campaign._start_daemon(
-            payload,
-            run=Run(camp_uuid, resolved_out, sock),
-            daemon=resolved_daemon,
-            tick_millis=2,
-        )
-    else:
-        camp = Campaign.start(
-            payload,
-            daemon=resolved_daemon,
-            directory=resolved_out,
-            run_id=camp_uuid,
-            socket_path=sock,
-            tick_millis=2,
-        )
-
     reporter = None
-    if project_id is not None:
-        from ..operator_report_runtime import NativeReportDispatch
-
-        reporter = NativeReportDispatch(
-            project_id=project_id,
-            run_id=camp_uuid,
-            live=plan.execution_mode is ExecutionMode.LIVE,
-        )
     next_report_tick = 0.0
     t0 = time.monotonic()
     deadline = t0 + max(30.0, float(plan.wall_time_seconds_max) + 15.0)
@@ -186,6 +164,33 @@ def run_plan_via_native_daemon(
             on_event(item)
 
     try:
+        if payload.get("runtime") == "synthetic" and plan.execution_mode is not ExecutionMode.LIVE:
+            camp = Campaign._start_daemon(
+                payload,
+                run=Run(camp_uuid, resolved_out, sock),
+                daemon=resolved_daemon,
+                tick_millis=2,
+            )
+        else:
+            camp = Campaign.start(
+                payload,
+                daemon=resolved_daemon,
+                directory=resolved_out,
+                run_id=camp_uuid,
+                socket_path=sock,
+                tick_millis=2,
+            )
+        spawned_pid = getattr(camp, "daemon_pid", None)
+        if type(spawned_pid) is int and spawned_pid > 0:
+            daemon_pid = spawned_pid
+        if project_id is not None:
+            from ..operator_report_runtime import NativeReportDispatch
+
+            reporter = NativeReportDispatch(
+                project_id=project_id,
+                run_id=camp_uuid,
+                live=plan.execution_mode is ExecutionMode.LIVE,
+            )
         if watch_codex_quota and project_id is not None:
             quota_watch = CodexQuotaWatch(SpendReceiptSink(project_id, camp_uuid), resolved_out)
             quota_watch.tick(time.monotonic())
@@ -243,11 +248,18 @@ def run_plan_via_native_daemon(
         _stop_daemon_pid(daemon_pid, fast=bool(stop_event and stop_event.is_set()))
         if quota_watch is not None:
             quota_watch.close()
-        if is_tmp_sock and sock.exists():
-            try:
-                sock.unlink()
-            except OSError as err:
-                _LOGGER.debug("Native AR socket cleanup skipped for %s: %s", sock, err)
+        for artifact in (
+            sock,
+            sock.with_suffix(".lock"),
+            sock.with_suffix(".launch"),
+            Path(f"{sock}.lock"),
+            Path(f"{sock}.launch"),
+        ):
+            if (is_tmp_sock or sock.parent != resolved_out) and (artifact.exists() or artifact.is_symlink()):
+                try:
+                    artifact.unlink()
+                except OSError as err:
+                    _LOGGER.debug("Native AR socket cleanup skipped for %s: %s", artifact, err)
 
     seed_map = (
         {str(k): str(v) for k, v in plan.target.seed_policy.items()}
@@ -327,6 +339,7 @@ def run_request_via_native_daemon(
         {
             "schema_version": "synth.run.request.v2",
             "execution_mode": "synthetic",
+            "experimental": bool(request.experimental),
             "objectives": {"goal": f"Autoresearch {request.suite}", "primary": "reward"},
             "limits": {
                 "cost_usd_max": f"{max(0.01, float(request.max_cost_usd)):.2f}",
@@ -379,4 +392,6 @@ def run_request_via_native_daemon(
         events=tuple(events),
         plan=resolved_plan,
         receipt=receipt,
+        heldout_status=receipt.heldout_status,
+        heldout_error=copy_heldout_error(receipt.heldout_error),
     )

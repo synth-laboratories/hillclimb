@@ -159,6 +159,7 @@ def build_temper_operator(
     run_id: str,
     project_id: Optional[UUID] = None,
     roster: Optional[RoleModelRoster] = None,
+    resolve_project_roster: bool = True,
     operator_dir: Optional[Path] = None,
     incumbent: Optional[Callable[[], Mapping[str, str]]] = None,
     daemon: Optional[str] = None,
@@ -170,7 +171,7 @@ def build_temper_operator(
     """
     run_dir = Path(run_dir)
     run = run_uuid(run_id)
-    if roster is None and project_id is not None:
+    if resolve_project_roster and roster is None and project_id is not None:
         roster = project_roster(project_id)
     roster = with_pinned_verifier(plan, roster)
     glyph = TemperGlyphSink(NdjsonGlyphJournal(run_dir / TEMPER_GLYPH_FILE, run=run), run=run)

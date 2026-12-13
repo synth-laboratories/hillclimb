@@ -19,6 +19,8 @@ __all__ = [
     "append_jsonl_record",
     "backfill_runs_dir",
     "record_run_summary",
+    "sandbox_usage_count",
+    "sandbox_usage_unmeasured",
 ]
 
 DEFAULT_LEDGER_PATH = Path(
@@ -116,6 +118,28 @@ def _opt_float(value: Any) -> Optional[float]:
     return float(value)
 
 
+def sandbox_usage_count(row: Mapping[str, Any]) -> int | None:
+    """Return the reported sandbox count when it is a nonnegative integer."""
+    value = row.get("sandboxes")
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    if isinstance(value, float) and not value.is_integer():
+        return None
+    try:
+        count = int(value)
+    except ValueError:
+        return None
+    return count if count >= 0 else None
+
+
+def sandbox_usage_unmeasured(row: Mapping[str, Any], count: int | None) -> bool:
+    """A present usage row establishes zero usage only with an explicit zero count."""
+    return count is None or (
+        count > 0
+        and (row.get("compute_cost_usd") is None or row.get("billing_source") == "unmeasured")
+    )
+
+
 def append_jsonl_record(jsonl_path: Path, record: Mapping[str, Any]) -> Path:
     """Append one immutable JSONL receipt line to `jsonl_path`."""
     target = Path(jsonl_path).expanduser().resolve()
@@ -192,8 +216,37 @@ class ResultsLedger:
         raw_combined = summary.get("combined_spend_usd")
         llm_cost = _opt_float(raw_llm)
         sb_cost = _opt_float(raw_sb)
-        if raw_combined is not None:
-            combined_cost: Optional[float] = float(raw_combined)
+        llm_unknown = raw_llm is None and ("llm_spend_usd" in summary or "llm_cost_usd" in summary)
+        model_rows = summary.get("model_usage") if isinstance(summary.get("model_usage"), list) else []
+        sb_rows = summary.get("sandbox_usage") if isinstance(summary.get("sandbox_usage"), list) else []
+        # Keep original rows in sandbox_json for reconciliation when a count is malformed.
+        counted_sandbox_rows = [
+            (row, sandbox_usage_count(row)) for row in sb_rows if isinstance(row, Mapping)
+        ]
+        sb_row_unmeasured = any(
+            sandbox_usage_unmeasured(row, count) for row, count in counted_sandbox_rows
+        )
+        if sb_row_unmeasured:
+            sb_cost = None
+        spend_unavailable = (
+            summary.get("spend_state") in ("unavailable", "unknown")
+            or bool(summary.get("spend_unknown"))
+            or sb_row_unmeasured
+        )
+        # Normal local runs without a sandbox write `sandbox_spend_usd: None` alongside valid
+        # `llm_spend_usd` and numeric `combined_spend_usd`; treat missing sandbox spend as
+        # unknown only when the summary marks spend unavailable/unknown, `sandbox_usage`
+        # reports an unmeasured sandbox, or `combined_spend_usd` is explicitly `None`.
+        combined_unknown = (
+            spend_unavailable
+            or ("combined_spend_usd" in summary and raw_combined is None)
+            or llm_unknown
+        )
+        if combined_unknown:
+            # Reported-unknown spend keeps the combined charge unknown, never partial.
+            combined_cost: Optional[float] = None
+        elif raw_combined is not None:
+            combined_cost = float(raw_combined)
         elif llm_cost is not None and sb_cost is not None:
             combined_cost = llm_cost + sb_cost
         elif llm_cost is not None:
@@ -204,8 +257,6 @@ class ResultsLedger:
             combined_cost = None
         wall_s = _opt_float(summary.get("wall_seconds"))
 
-        model_rows = summary.get("model_usage") if isinstance(summary.get("model_usage"), list) else []
-        sb_rows = summary.get("sandbox_usage") if isinstance(summary.get("sandbox_usage"), list) else []
         objs = summary.get("objectives") if isinstance(summary.get("objectives"), Mapping) else {}
         artifacts = summary.get("artifacts") if isinstance(summary.get("artifacts"), Mapping) else {}
 
@@ -227,7 +278,7 @@ class ResultsLedger:
 
         sb_provider = str(summary.get("sandbox_provider") or "modal")
         sb_detail = ", ".join(str(r.get("provider") or "") for r in sb_rows if isinstance(r, Mapping) and r.get("provider"))
-        sb_count = sum(int(r["sandboxes"]) for r in sb_rows if isinstance(r, Mapping) and r.get("sandboxes") is not None)
+        sb_count = sum(count for _, count in counted_sandbox_rows if count is not None)
         sb_vcpu_h = _sum_opt_float(sb_rows, "vcpu_hours")
         sb_gib_h = _sum_opt_float(sb_rows, "gib_hours")
         sb_wall_s = _sum_opt_float(sb_rows, "sandbox_seconds")

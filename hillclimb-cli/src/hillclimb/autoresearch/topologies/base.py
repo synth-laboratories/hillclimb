@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 from ..pricing import DEFAULT_AUTORESEARCH_MODEL
+from .lane_diversity import AR_SEMANTICS_V1, resolve_ar_semantics_version
 
 if TYPE_CHECKING:
     from ...request.plan_types import ResolvedRunPlan
@@ -40,6 +41,7 @@ class TopologyProvenance:
     source_file: str
     source_sha256: str
     dirty: bool = False
+    ar_semantics_version: str = AR_SEMANTICS_V1
 
     @property
     def spec_id(self) -> str:
@@ -51,6 +53,7 @@ class TopologyProvenance:
             "name": self.name,
             "version": self.version,
             "spec_id": self.spec_id,
+            "ar_semantics_version": self.ar_semantics_version,
             "git_commit": self.git_commit,
             "dirty": self.dirty,
             "source_file": self.source_file,
@@ -108,6 +111,7 @@ class AgentOutcome:
     session_id: Optional[str] = None
     session_jsonl_path: Optional[str] = None
     summary: Optional[str] = None
+    rejection_reason: str | None = None
 
 
 @dataclass
@@ -137,6 +141,16 @@ class SwarmTopology(ABC):
     version: str = "0.1.0"
     description: str
     supports_continuous_pool: bool = False
+
+    @property
+    def semantics_version(self) -> str:
+        """Canonical AR semantics version stamped into provenance, receipts, and summaries."""
+        return AR_SEMANTICS_V1
+
+    def configured(self, options: Mapping[str, object] | None = None) -> SwarmTopology:
+        """Return a topology instance validated and configured with ``options``."""
+        resolve_ar_semantics_version(self.name, options)
+        return self
 
     def provenance(self) -> TopologyProvenance:
         return topology_provenance(self)
@@ -277,4 +291,5 @@ def topology_provenance(topology: SwarmTopology) -> TopologyProvenance:
         source_file=rel_file,
         source_sha256=src_sha,
         dirty=dirty,
+        ar_semantics_version=topology.semantics_version,
     )

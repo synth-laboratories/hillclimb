@@ -2,70 +2,52 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
-from tempfile import NamedTemporaryFile
 import threading
+from collections.abc import Iterator, Mapping
+from contextlib import closing, contextmanager
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
-from ..research_work import RESEARCH_EVENT
 from ..objective_measurements import MAX_OBJECTIVE_MEASUREMENTS, OBJECTIVE_MEASURED
+from ..research_work import RESEARCH_EVENT
 from ..temper_boxes import MAX_TEMPER_FIRING_EVENTS
-from .limit_watchdog import wall_cutoff
+from .research_delivery import PendingResearchMessage
+from .store_execution import (
+    RUN_WITH_WALL_LIMIT_SQL,
+    ExecutionStoreMixin,
+    LeaseRecoveryError,
+    decode_observed_run,
+)
 from .store_schema import (
     SCHEMA_SQL,
     decode_event,
     decode_message,
     decode_output,
-    decode_run,
     decode_sandbox,
     dumps_json,
     parse_cursor,
 )
-from .wire import new_wire_id, utc_now_rfc3339
+from .temper_firing import FiringProjectionError
+from .wire import (
+    build_run_message,
+    build_run_snapshot,
+    new_wire_id,
+    utc_now_rfc3339,
+)
 
-__all__ = ["SwarmsStore"]
+__all__ = ["LeaseRecoveryError", "SwarmsStore"]
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _NON_TERMINAL_TASK_STATES = ("queued", "running", "pending", "paused", "pausing", "cancelling")
-_TERMINAL_RUN_TO_TASK_STATE: dict[str, str] = {
-    "completed": "completed",
-    "partial": "completed",
-    "cancelled": "cancelled",
-    "failed": "failed",
-}
-
-_RUN_WITH_WALL_LIMIT = """
-SELECT runs.*, CASE WHEN state = 'in_doubt' AND execution_closed = 0 THEN (
-    SELECT payload_json FROM run_events
-    WHERE run_events.run_id = runs.run_id AND kind = 'run.limit_reached'
-      AND json_extract(payload_json, '$.stop_reason') = 'wall_time_seconds_max'
-    ORDER BY sequence DESC LIMIT 1
-) END AS wall_limit_event_json
-FROM runs
-"""
 
 
-def _decode_observed_run(row: sqlite3.Row) -> dict[str, Any]:
-    record = decode_run(row)
-    if raw := row["wall_limit_event_json"]:
-        event = json.loads(raw)
-        # Old journals have the observation time but no cutoff details.
-        cutoff = event.get("wall_cutoff")
-        if cutoff is None and type(event.get("at_ms")) is int:
-            cutoff = wall_cutoff(record, event["at_ms"])
-        if cutoff is not None:
-            record["wall_cutoff"] = cutoff
-    return record
-
-
-class SwarmsStore:
+class SwarmsStore(ExecutionStoreMixin):
     """Thread-safe SQLite WAL + CAS storage for local multi-run Swarms gateway."""
 
     def __init__(self, state_dir: Path) -> None:
@@ -141,24 +123,33 @@ class SwarmsStore:
     # -- CAS -----------------------------------------------------------------
 
     def put_cas_bytes(self, content: bytes) -> tuple[str, int]:
-        """Atomically persist content bytes under `cas/sha256/<digest>`."""
+        """Persist verified content at its digest, repairing an invalid existing blob."""
         digest = hashlib.sha256(content).hexdigest()
         dest = self.cas_dir / digest
-        if not dest.is_file():
-            tmp_path: Path | None = None
+        try:
+            with dest.open("rb") as existing:
+                digest_matches = hashlib.file_digest(existing, "sha256").hexdigest() == digest
+        except FileNotFoundError:
+            digest_matches = False
+        if digest_matches:
+            return digest, len(content)
+        staging: Path | None = None
+        try:
+            with NamedTemporaryFile(mode="wb", dir=self.cas_dir, prefix=".cas.", delete=False) as handle:
+                staging = Path(handle.name)
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(staging, dest)
+            staging = None
+            directory = os.open(self.cas_dir, os.O_RDONLY)
             try:
-                with NamedTemporaryFile(
-                    mode="wb", dir=self.cas_dir, prefix=".cas.", delete=False
-                ) as handle:
-                    tmp_path = Path(handle.name)
-                    handle.write(content)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_path, dest)
-                tmp_path = None
+                os.fsync(directory)
             finally:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
+                os.close(directory)
+        finally:
+            if staging is not None:
+                staging.unlink(missing_ok=True)
         return digest, len(content)
 
     def get_cas_bytes(self, digest_sha256: str) -> bytes | None:
@@ -385,17 +376,47 @@ class SwarmsStore:
                     "VALUES (?, ?, ?)",
                     (record["run_id"], owner_id, now),
                 )
-        found = self.get_run(str(record["run_id"]))
-        assert found is not None
-        return found
+            found = self._write_conn.execute(
+                RUN_WITH_WALL_LIMIT_SQL + " WHERE run_id = ?", (record["run_id"],)
+            ).fetchone()
+            assert found is not None
+            return decode_observed_run(found)
+
+    def admit_run(
+        self, record: Mapping[str, Any], *, owner_id: str, sandbox_id: str,
+        sandbox_provider: str, idempotency_key: str | None, request_hash: str,
+    ) -> dict[str, Any]:
+        """Commit the run, launch response, and queue entry before starting a worker."""
+        run_id = str(record["run_id"])
+        now = str(record["created_at"])
+        with self._write_tx():
+            created = self.create_run(record, owner_id=owner_id)
+            self.upsert_sandbox(
+                run_id=run_id, sandbox_id=sandbox_id, role="worker", state="ready",
+                provider=sandbox_provider, created_at=now, ready_at=now, observed_at=now,
+            )
+            self.upsert_task(run_id, "seed", "queued")
+            self._insert_event_locked(
+                run_id=run_id, event_id=new_wire_id("evt"), kind="run.queued",
+                original_kind="queued", observed_at=now, payload={"sandbox_id": sandbox_id},
+            )
+            snapshot = build_run_snapshot(created)
+            if idempotency_key:
+                self._write_conn.execute(
+                    "INSERT INTO idempotency_keys "
+                    "(scope, idem_key, request_hash, status_code, response_json, created_at) "
+                    "VALUES (?, ?, ?, 201, ?, ?)",
+                    ("POST:/v1/runs", idempotency_key, request_hash, dumps_json(snapshot), now),
+                )
+            return snapshot
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         conn = self._open_read_connection()
         try:
-            row = conn.execute(_RUN_WITH_WALL_LIMIT + " WHERE run_id = ?", (run_id,)).fetchone()
+            row = conn.execute(RUN_WITH_WALL_LIMIT_SQL + " WHERE run_id = ?", (run_id,)).fetchone()
         finally:
             conn.close()
-        return _decode_observed_run(row) if row is not None else None
+        return decode_observed_run(row) if row is not None else None
 
     def count_runs(self) -> int:
         conn = self._open_read_connection()
@@ -430,74 +451,15 @@ class SwarmsStore:
         conn = self._open_read_connection()
         try:
             rows = conn.execute(
-                _RUN_WITH_WALL_LIMIT + f" {where_sql} ORDER BY seq_id DESC LIMIT ?",
+                RUN_WITH_WALL_LIMIT_SQL + f" {where_sql} ORDER BY seq_id DESC LIMIT ?",
                 (*params, bounded + 1),
             ).fetchall()
         finally:
             conn.close()
         has_more = len(rows) > bounded
-        page = [_decode_observed_run(r) for r in rows[:bounded]]
+        page = [decode_observed_run(r) for r in rows[:bounded]]
         next_cursor = str(page[-1]["seq_id"]) if (has_more and page) else None
         return page, has_more, next_cursor
-
-    def execution_owner(self, run_id: str) -> str | None:
-        with self._lock:
-            row = self._write_conn.execute(
-                "SELECT owner_id FROM run_execution_owners WHERE run_id = ?", (run_id,),
-            ).fetchone()
-        return str(row["owner_id"]) if row is not None else None
-
-    def record_native_daemon(self, run_id: str, socket_path: str, pid: int) -> None:
-        with self._write_tx():
-            self._write_conn.execute(
-                "INSERT INTO run_native_daemons (run_id, socket_path, pid) VALUES (?, ?, ?)",
-                (run_id, socket_path, pid),
-            )
-
-    def native_daemon(self, run_id: str) -> tuple[str, int] | None:
-        with self._lock:
-            row = self._write_conn.execute(
-                "SELECT socket_path, pid FROM run_native_daemons WHERE run_id = ?", (run_id,),
-            ).fetchone()
-            return (str(row["socket_path"]), int(row["pid"])) if row is not None else None
-
-    def adopt_native_execution(
-        self, run_id: str, owner_id: str, *, previous_pid: int, pid: int,
-    ) -> bool:
-        with self._write_tx():
-            known = self._write_conn.execute(
-                "SELECT pid FROM run_native_daemons WHERE run_id = ?", (run_id,),
-            ).fetchone()
-            if known is None or known["pid"] != previous_pid:
-                return False
-            adopted = self._write_conn.execute(
-                "UPDATE run_execution_owners SET owner_id = ?, claimed_at = ? "
-                "WHERE run_id = ? AND EXISTS (SELECT 1 FROM runs WHERE run_id = ? "
-                "AND execution_closed = 0 AND state IN ('running', 'pausing', 'paused', 'cancelling'))",
-                (owner_id, utc_now_rfc3339(), run_id, run_id),
-            ).rowcount
-            if adopted and pid != previous_pid:
-                self._write_conn.execute("UPDATE run_native_daemons SET pid = ? WHERE run_id = ?", (pid, run_id))
-            return bool(adopted)
-
-    def adopt_temper_execution(self, run_id: str, owner_id: str) -> bool:
-        """Claim an interrupted in-process (Temper-path) run for this gateway."""
-        with self._write_tx():
-            return bool(self._write_conn.execute(
-                "UPDATE run_execution_owners SET owner_id = ?, claimed_at = ? "
-                "WHERE run_id = ? AND NOT EXISTS (SELECT 1 FROM run_native_daemons WHERE run_id = ?) "
-                "AND EXISTS (SELECT 1 FROM runs WHERE run_id = ? "
-                "AND execution_closed = 0 AND state IN ('running', 'pausing', 'paused', 'cancelling'))",
-                (owner_id, utc_now_rfc3339(), run_id, run_id, run_id),
-            ).rowcount)
-
-    def native_daemon_sequence(self, run_id: str) -> int:
-        with self._lock:
-            row = self._write_conn.execute(
-                "SELECT max(json_extract(extra_json, '$.native_sequence')) "
-                "FROM run_events WHERE run_id = ?", (run_id,),
-            ).fetchone()
-            return int(row[0] or 0)
 
     def events_of_kind(self, run_id: str, kind: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -506,53 +468,6 @@ class SwarmsStore:
                 (run_id, kind),
             ).fetchall()
             return [decode_event(row) for row in rows]
-
-    def interrupted_executions(self) -> list[str]:
-        with self._lock:
-            rows = self._write_conn.execute(
-                "SELECT run_id FROM runs WHERE execution_closed = 0 "
-                "AND state IN ('queued', 'running', 'pausing', 'paused', 'cancelling')"
-            ).fetchall()
-        return [str(row["run_id"]) for row in rows]
-
-    def mark_execution_in_doubt(self, run_id: str, detail: str) -> bool:
-        """Retain the control receipt and record unconfirmed execution ownership."""
-        failure = {"code": "run_owner_unavailable", "detail": detail}
-        now = utc_now_rfc3339()
-        with self._write_tx():
-            changed = self._write_conn.execute(
-                "UPDATE runs SET state = 'in_doubt', pause_json = NULL, failure_json = ?, "
-                "metadata_json = json_remove(json_set(metadata_json, '$.last_observed_slots', "
-                "CASE WHEN json_type(metadata_json, '$.live_slots') = 'array' "
-                "THEN json_extract(metadata_json, '$.live_slots') ELSE json('[]') END), '$.live_slots'), "
-                "updated_at = ? "
-                "WHERE run_id = ? AND execution_closed = 0 AND state <> 'in_doubt'",
-                (dumps_json(failure), now, run_id),
-            ).rowcount
-            if changed:
-                row = self._write_conn.execute(
-                    "SELECT json_extract(metadata_json, '$.last_observed_slots') FROM runs WHERE run_id = ?",
-                    (run_id,),
-                ).fetchone()
-                last_slots = json.loads(row[0])
-                self._insert_event_locked(
-                    run_id=run_id,
-                    event_id=new_wire_id("evt"),
-                    kind="run.in_doubt",
-                    original_kind="in_doubt",
-                    observed_at=now,
-                    payload={**failure, "last_observed_slots": last_slots},
-                    extra=failure,
-                )
-        return changed == 1
-
-    def update_run(
-        self, run_id: str, *, only_open: bool = False, **fields: Any,
-    ) -> dict[str, Any] | None:
-        with self._write_tx():
-            if not self._update_run_locked(run_id, only_open=only_open, fields=fields):
-                return None
-        return self.get_run(run_id)
 
     def update_labels_cas(
         self,
@@ -576,10 +491,10 @@ class SwarmsStore:
             )
             if cur.rowcount == 1:
                 row = self._write_conn.execute(
-                    _RUN_WITH_WALL_LIMIT + " WHERE run_id = ?", (run_id,)
+                    RUN_WITH_WALL_LIMIT_SQL + " WHERE run_id = ?", (run_id,)
                 ).fetchone()
                 assert row is not None
-                decoded = _decode_observed_run(row)
+                decoded = decode_observed_run(row)
                 return decoded, int(decoded["labels_revision"])
             row = self._write_conn.execute(
                 "SELECT labels_revision FROM runs WHERE run_id = ?", (run_id,)
@@ -587,189 +502,6 @@ class SwarmsStore:
             if row is None:
                 return None, None
             return None, int(row["labels_revision"])
-
-    def _update_run_locked(self, run_id: str, *, only_open: bool, fields: Mapping[str, Any]) -> bool:
-        json_map = {
-            "labels": "labels_json",
-            "limits_history": "limits_history_json",
-            "guidance": "guidance_json",
-            "inputs": "inputs_json",
-            "config": "config_json",
-            "metadata": "metadata_json",
-            "control": "control_json",
-            "pause": "pause_json",
-            "failure": "failure_json",
-            "result_summary": "result_summary_json",
-        }
-        bool_cols = {"execution_closed", "accounting_final", "cleanup_complete", "result_available"}
-        now = utc_now_rfc3339()
-        assignments: list[str] = ["updated_at = ?"]
-        values: list[Any] = [now]
-        for key, value in fields.items():
-            if key in json_map:
-                assignments.append(f"{json_map[key]} = ?")
-                values.append(dumps_json(value) if value is not None else None)
-            elif key in bool_cols:
-                assignments.append(f"{key} = ?")
-                values.append(int(bool(value)))
-            else:
-                assignments.append(f"{key} = ?")
-                values.append(value)
-        values.append(run_id)
-        terminal_task_state = _TERMINAL_RUN_TO_TASK_STATE.get(str(fields.get("state") or ""))
-        open_condition = " AND execution_closed = 0" if only_open else ""
-        changed = self._write_conn.execute(
-            f"UPDATE runs SET {', '.join(assignments)} WHERE run_id = ?{open_condition}",
-            values,
-        ).rowcount
-        if not changed:
-            return False
-        if terminal_task_state is not None:
-            self._finalize_tasks_locked(run_id, terminal_task_state, now)
-        return True
-
-    def record_docker_lease(
-        self, run_id: str, name: str, daemon_id: str, container_id: str | None,
-    ) -> None:
-        """Record a creation intent, then attach the immutable Docker ID before start."""
-        with self._write_tx():
-            if container_id is None:
-                self._write_conn.execute(
-                    "INSERT INTO run_docker_lease_scopes (run_id, directory_identity) VALUES (?, ?) "
-                    "ON CONFLICT(run_id) DO NOTHING",
-                    (run_id, self._directory_identity),
-                )
-                changed = self._write_conn.execute(
-                    "INSERT INTO run_docker_leases (run_id, lease_name, daemon_id) "
-                    "SELECT runs.run_id, ?, ? FROM runs JOIN run_docker_lease_scopes USING (run_id) "
-                    "WHERE runs.run_id = ? AND execution_closed = 0 AND directory_identity = ?",
-                    (name, daemon_id, run_id, self._directory_identity),
-                ).rowcount
-            else:
-                changed = self._write_conn.execute(
-                    "UPDATE run_docker_leases SET container_id = ? "
-                    "WHERE run_id = ? AND lease_name = ? AND daemon_id = ? AND container_id IS NULL "
-                    "AND EXISTS (SELECT 1 FROM runs JOIN run_docker_lease_scopes USING (run_id) "
-                    "WHERE runs.run_id = ? AND execution_closed = 0 AND directory_identity = ?)",
-                    (container_id, run_id, name, daemon_id, run_id, self._directory_identity),
-                ).rowcount
-            if changed != 1:
-                raise RuntimeError(f"Could not record Docker lease {name} for {run_id}")
-
-    def interrupted_docker_leases(self) -> dict[str, list[tuple[str, str | None]]]:
-        with self._lock:
-            rows = self._write_conn.execute(
-                "SELECT leases.run_id, leases.daemon_id, leases.container_id "
-                "FROM run_docker_leases AS leases JOIN runs USING (run_id) "
-                "JOIN run_docker_lease_scopes USING (run_id) "
-                "WHERE runs.execution_closed = 0 AND directory_identity = ? AND NOT EXISTS "
-                "(SELECT 1 FROM run_closeouts WHERE run_id = leases.run_id)",
-                (self._directory_identity,),
-            ).fetchall()
-        leases: dict[str, list[tuple[str, str | None]]] = {}
-        for row in rows:
-            leases.setdefault(row["run_id"], []).append((row["daemon_id"], row["container_id"]))
-        return leases
-
-    def settle_recovered_docker_run(self, run_id: str) -> dict[str, Any] | None:
-        """Close interrupted execution after all of its Docker leases are gone."""
-        now = utc_now_rfc3339()
-        detail = "Gateway restarted during execution and removed the recorded Docker workers"
-        with self._write_tx():
-            row = self._write_conn.execute(
-                "SELECT * FROM runs WHERE run_id = ? AND execution_closed = 0", (run_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            record = decode_run(row)
-            metadata = dict(record["metadata"] or {})
-            if "live_slots" in metadata:
-                metadata["last_observed_slots"] = metadata.pop("live_slots")
-            self._update_run_locked(run_id, only_open=True, fields={
-                "state": "partial", "pause": None, "closed_at": now, "metadata": metadata,
-                "failure": {"code": "gateway_interrupted", "detail": detail},
-                "execution_closed": True, "cleanup_complete": True, "accounting_final": False,
-            })
-            self._write_conn.execute(
-                "UPDATE run_sandboxes SET state = 'destroyed', destroyed_at = ?, observed_at = ? "
-                "WHERE run_id = ?",
-                (now, now, run_id),
-            )
-            return self._insert_event_locked(
-                run_id=run_id, event_id=new_wire_id("evt"), kind="run.partial",
-                original_kind="partial", observed_at=now,
-                payload={"detail": detail, "execution_closed": True, "cleanup_complete": True, "accounting_final": False},
-            )
-
-    def stage_closeout(
-        self, run_id: str, *, fields: Mapping[str, Any], sandbox_id: str,
-        outputs: list[tuple[str, bytes, str]], event_extra: Mapping[str, Any],
-    ) -> bool:
-        """Retain an owner's finished result before exposing it to clients."""
-        references = []
-        for filename, content, media_type in outputs:
-            digest, size = self.put_cas_bytes(content)
-            references.append((new_wire_id("out"), filename, digest, size, media_type))
-        document = {
-            "schema_version": "hillclimb.gateway-closeout.v1",
-            "fields": dict(fields), "sandbox_id": sandbox_id, "outputs": references,
-            "event_id": new_wire_id("evt"), "event_extra": dict(event_extra),
-        }
-        with self._write_tx():
-            return bool(self._write_conn.execute(
-                "INSERT INTO run_closeouts (run_id, owner_id, document_json) "
-                "SELECT runs.run_id, owners.owner_id, ? FROM runs "
-                "JOIN run_execution_owners AS owners ON owners.run_id = runs.run_id "
-                "WHERE runs.run_id = ? AND execution_closed = 0 "
-                "ON CONFLICT(run_id) DO NOTHING",
-                (dumps_json(document), run_id),
-            ).rowcount)
-
-    def pending_closeouts(self) -> list[str]:
-        with self._lock:
-            return [str(row[0]) for row in self._write_conn.execute("SELECT run_id FROM run_closeouts")]
-
-    def publish_closeout(self, run_id: str, *, recovering: bool = False) -> dict[str, Any] | None:
-        """Commit a staged result, artifact references, and its terminal event together."""
-        with self._write_tx():
-            row = self._write_conn.execute(
-                "SELECT pending.document_json FROM run_closeouts AS pending "
-                "JOIN run_execution_owners AS owners USING (run_id) "
-                "WHERE pending.run_id = ? AND pending.owner_id = owners.owner_id",
-                (run_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            document = json.loads(row["document_json"])
-            if not isinstance(document, dict) or document.get("schema_version") != "hillclimb.gateway-closeout.v1":
-                raise ValueError(f"Unsupported closeout schema for {run_id}")
-            fields = document["fields"]
-            if recovering:
-                for _, filename, digest, size, _ in document["outputs"]:
-                    content = self.get_cas_bytes(digest)
-                    if content is None or len(content) != size or hashlib.sha256(content).hexdigest() != digest:
-                        raise ValueError(f"Missing or corrupt closeout artifact {filename} for {run_id}")
-            if not self._update_run_locked(run_id, only_open=True, fields=fields):
-                return None
-            closed_at = fields["closed_at"]
-            self._write_conn.executemany(
-                "INSERT INTO run_outputs (run_id, output_id, filename, state, revision_id, "
-                "digest_sha256, byte_size, media_type, created_at) "
-                "VALUES (?, ?, ?, 'available', 'rev_1', ?, ?, ?, ?)",
-                ((run_id, *output, closed_at) for output in document["outputs"]),
-            )
-            if fields["cleanup_complete"]:
-                self._write_conn.execute(
-                    "UPDATE run_sandboxes SET state = 'destroyed', destroyed_at = ?, observed_at = ? "
-                    "WHERE run_id = ? AND sandbox_id = ?",
-                    (closed_at, closed_at, run_id, document["sandbox_id"]),
-                )
-            event = self._insert_event_locked(
-                run_id=run_id, event_id=document["event_id"], kind=f"run.{fields['state']}",
-                original_kind=fields["state"], observed_at=closed_at, extra=document["event_extra"],
-            )
-            self._write_conn.execute("DELETE FROM run_closeouts WHERE run_id = ?", (run_id,))
-            return event
 
     # -- Events --------------------------------------------------------------
 
@@ -792,7 +524,7 @@ class SwarmsStore:
                 previous_revision = (prior["payload"] or {}).get("revision") if prior is not None else None
                 if type(previous_revision) is int and previous_revision >= payload["revision"]:
                     return prior
-            return self._insert_event_locked(
+            row = self._insert_event_locked(
                 run_id=run_id,
                 event_id=event_id,
                 kind=kind,
@@ -803,6 +535,50 @@ class SwarmsStore:
                 payload=payload,
                 extra=extra,
             )
+            if kind == "run.started" and original_kind == "started" and extra is not None:
+                self._project_ar_start_locked(run_id, extra, observed_at=row["observed_at"])
+            elif kind == "run.settled" and original_kind == "settled":
+                self._write_conn.execute(
+                    "UPDATE runs SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.steps_settled', "
+                    "COALESCE(json_extract(metadata_json, '$.steps_settled'), 0) + 1), updated_at = ? WHERE run_id = ?",
+                    (row["observed_at"], run_id),
+                )
+            return row
+
+    def _project_ar_start_locked(self, run_id: str, extra: Mapping[str, Any], *, observed_at: str) -> None:
+        planned = extra.get("actors_planned")
+        if type(planned) is not int or planned <= 0:
+            planned = extra.get("total_steps")
+        self._write_conn.execute(
+            "UPDATE runs SET metadata_json = json_insert(COALESCE(metadata_json, '{}'), '$.steps_settled', 0), "
+            "updated_at = ? WHERE run_id = ?", (observed_at, run_id),
+        )
+        if type(planned) is int and planned > 0:
+            self._write_conn.execute(
+                "UPDATE runs SET metadata_json = json_set(metadata_json, '$.steps_total', ?) WHERE run_id = ?",
+                (planned, run_id),
+            )
+        spent = extra.get("spent_micros")
+        if type(spent) is int:
+            self._update_run_locked(run_id, only_open=True, fields={"spent_usd": spent / 1_000_000})
+
+    def repair_ar_step_projection(self, run_id: str) -> None:
+        """Reconcile snapshots written by older gateways from the journal before replay."""
+        with self._write_tx():
+            self._write_conn.execute(
+                "UPDATE runs SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.steps_settled', "
+                "(SELECT count(*) FROM run_events WHERE run_id = runs.run_id "
+                "AND kind = 'run.settled' AND original_kind = 'settled')) WHERE run_id = ?",
+                (run_id,),
+            )
+
+    def has_temper_event(self, run_id: str, sequence: int) -> bool:
+        with closing(self._open_read_connection()) as conn:
+            return conn.execute(
+                "SELECT 1 FROM run_events WHERE run_id = ? "
+                "AND json_extract(extra_json, '$.temper_source_seq') = ? LIMIT 1",
+                (run_id, sequence),
+            ).fetchone() is not None
 
     def _insert_event_locked(
         self,
@@ -879,6 +655,118 @@ class SwarmsStore:
         return page, has_more, next_cursor, resume_cursor
 
     # -- Messages, Outputs, Tasks, Sandboxes ---------------------------------
+
+    def project_temper_firing(
+        self, run_id: str, *, event_payload: Mapping[str, Any], observed_at: str, thread_id: str,
+        wake_text: str | None, inbox_recipient: str | None,
+    ) -> bool:
+        """Publish the firing and stage its optional inbox wake once under the same identity."""
+        firing_id = event_payload["firing_id"]
+        with self._write_tx():
+            claimed = self._write_conn.execute(
+                "INSERT INTO run_temper_firing_projections (firing_id, run_id) VALUES (?, ?) "
+                "ON CONFLICT(firing_id) DO NOTHING",
+                (firing_id, run_id),
+            ).rowcount
+            if not claimed:
+                [prior_run] = self._write_conn.execute(
+                    "SELECT run_id FROM run_temper_firing_projections WHERE firing_id = ?", (firing_id,),
+                ).fetchone()
+                if prior_run != run_id:
+                    raise FiringProjectionError("Temper Box firing was previously projected under another run")
+                return False
+            self._insert_event_locked(
+                run_id=run_id, event_id=new_wire_id("evt"), kind="temper_box.fired",
+                original_kind="temper_box.fired", observed_at=observed_at, payload=event_payload,
+            )
+            if wake_text is not None:
+                message_id = new_wire_id("msg")
+                context = {field: event_payload[field] for field in ("firing_id", "box_id", "recipient_id")}
+                accepted = {"kind": "accepted"}
+                body = {"kind": "available", "text": wake_text, **context}
+                if inbox_recipient is not None:
+                    body["recipient"] = inbox_recipient
+                self.append_message(
+                    run_id=run_id, message_id=message_id, thread_id=thread_id, author="temper_box",
+                    kind="directive", body=body, state=accepted,
+                )
+                if inbox_recipient is not None:
+                    self._write_conn.execute("INSERT INTO run_research_message_outbox VALUES (?)", (message_id,))
+                self._insert_event_locked(
+                    run_id=run_id, event_id=new_wire_id("evt"), kind="run.message.accepted",
+                    original_kind="run.message.accepted", observed_at=observed_at,
+                    payload={"message_id": message_id, "state": accepted, "author": "temper_box", **context},
+                )
+            return True
+
+    def admit_customer_message(
+        self, run_id: str, *, thread_id: str, kind: str, text: str, research_recipient: str | None,
+        idempotency_key: str | None, request_hash: str,
+    ) -> dict[str, Any]:
+        """Commit acceptance, acknowledgement, and any pending Temper delivery together."""
+        message_id, reply_id = new_wire_id("msg"), new_wire_id("msg")
+        recipient = {"recipient": research_recipient} if research_recipient is not None else {}
+        accepted = {"kind": "accepted"}
+        posted = {"kind": "posted"}
+        with self._write_tx():
+            row = self.append_message(
+                run_id=run_id, message_id=message_id, thread_id=thread_id, author="customer", kind=kind,
+                body={"kind": "available", "text": text, **recipient}, state=accepted,
+            )
+            if research_recipient is not None:
+                self._write_conn.execute(
+                    "INSERT INTO run_research_message_outbox VALUES (?)", (message_id,),
+                )
+            self._insert_event_locked(
+                run_id=run_id, event_id=new_wire_id("evt"), kind="run.message.accepted",
+                original_kind="run.message.accepted", observed_at=row["created_at"],
+                payload={"message_id": message_id, "state": accepted, "author": "customer", **recipient},
+            )
+            reply = self.append_message(
+                run_id=run_id, message_id=reply_id, thread_id=thread_id, author="manager", kind="reply",
+                body={"kind": "available", "text": f"Acknowledged {kind} for local run {run_id}."},
+                state=posted, reply_to_message_id=message_id,
+            )
+            self._insert_event_locked(
+                run_id=run_id, event_id=new_wire_id("evt"), kind="run.message.posted",
+                original_kind="run.message.posted", observed_at=reply["created_at"],
+                payload={"message_id": reply_id, "state": posted, "author": "manager",
+                         "reply_to_message_id": message_id},
+            )
+            payload = build_run_message(row)
+            self._retain_control_replay_locked(
+                run_id, "messages", idempotency_key, 201, payload, request_hash=request_hash,
+            )
+            return payload
+
+    def pending_research_messages(self, run_id: str | None = None) -> list[PendingResearchMessage]:
+        with closing(self._open_read_connection()) as conn:
+            rows = conn.execute(
+                "SELECT messages.run_id, message_id, messages.author, messages.kind, messages.body_json "
+                "FROM run_research_message_outbox "
+                "JOIN run_messages AS messages USING (message_id) "
+                "WHERE (? IS NULL OR messages.run_id = ?) ORDER BY messages.id",
+                (run_id, run_id),
+            ).fetchall()
+        return [PendingResearchMessage(*row) for row in rows]
+
+    def finish_research_message(self, run_id: str, message_id: str, *, delivered: bool) -> bool:
+        """Record delivery evidence and retire only the matching pending message."""
+        kind = "run.message.delivered" if delivered else "run.message.delivery_refused"
+        with self._write_tx():
+            changed = self._write_conn.execute(
+                "DELETE FROM run_research_message_outbox WHERE message_id = ? "
+                "AND EXISTS (SELECT 1 FROM run_messages WHERE message_id = ? AND run_id = ?)",
+                (message_id, message_id, run_id),
+            ).rowcount
+            if not changed:
+                return False
+            self._insert_event_locked(
+                run_id=run_id, event_id=new_wire_id("evt"), kind=kind, original_kind=kind,
+                observed_at=utc_now_rfc3339(),
+                payload={"message_id": message_id, **({} if delivered else {"reason": "inbox_closed"})},
+            )
+            return True
 
     def append_message(
         self,
@@ -1146,6 +1034,25 @@ class SwarmsStore:
             conn.close()
         return [decode_sandbox(r) for r in rows]
 
+    def execution_sandbox_id(self, run_id: str) -> str | None:
+        """Find the sandbox admitted with the run, independent of worker projections."""
+        with closing(self._open_read_connection()) as conn:
+            admitted = conn.execute(
+                "SELECT json_extract(payload_json, '$.sandbox_id') FROM run_events "
+                "WHERE run_id = ? AND kind = 'run.queued' ORDER BY sequence LIMIT 1", (run_id,),
+            ).fetchone()
+            if admitted is not None and admitted[0] is not None:
+                row = conn.execute(
+                    "SELECT sandbox_id FROM run_sandboxes WHERE run_id = ? AND sandbox_id = ?",
+                    (run_id, admitted[0]),
+                ).fetchone()
+                return row[0] if row is not None else None
+            rows = conn.execute(
+                "SELECT sandbox_id FROM run_sandboxes WHERE run_id = ? ORDER BY id LIMIT 2", (run_id,),
+            ).fetchall()
+        # Older admissions inserted the execution sandbox before the queue event or any worker.
+        return rows[0][0] if rows and (admitted is not None or len(rows) == 1) else None
+
     @staticmethod
     def _latest_research_event(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
         row = conn.execute(
@@ -1177,10 +1084,10 @@ class SwarmsStore:
         conn = self._open_read_connection()
         try:
             conn.execute("BEGIN DEFERRED")
-            run_row = conn.execute(_RUN_WITH_WALL_LIMIT + " WHERE run_id = ?", (run_id,)).fetchone()
+            run_row = conn.execute(RUN_WITH_WALL_LIMIT_SQL + " WHERE run_id = ?", (run_id,)).fetchone()
             if run_row is None:
                 return None
-            record = _decode_observed_run(run_row)
+            record = decode_observed_run(run_row)
 
             latest_row = conn.execute(
                 "SELECT sequence, observed_at FROM run_events "

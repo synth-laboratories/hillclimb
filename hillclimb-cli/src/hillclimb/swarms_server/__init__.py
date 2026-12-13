@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .executor import default_state_dir
 from .manager import RunManager, SwarmsServerConfig
 from .store import SwarmsStore
 from .wire import (
@@ -24,6 +25,7 @@ __all__ = [
     "create_app",
     "create_swarms_app",
     "decode_wire_id",
+    "default_state_dir",
     "encode_wire_id",
     "new_uuid7",
     "new_wire_id",

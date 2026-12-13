@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
 from typing import Literal
 from uuid import UUID
 
@@ -10,7 +11,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from ..launcher import default_daemon
-from ..run_results import result_receipt
+from ..run_results import ATTEMPTS_AFTER_MAX, result_receipt
 from .catalog import (
     build_families_payload,
     build_launch_choices_payload,
@@ -85,6 +86,7 @@ def build_resources_router(manager: RunManager) -> APIRouter:
     @router.get("/v1/runs/{run_id}/result")
     async def get_run_result(
         run_id: str, projection: Literal["hillclimb.cli.results.v1"] | None = None,
+        attempts_after: int | None = Query(default=None, ge=0, le=ATTEMPTS_AFTER_MAX),
     ) -> JSONResponse:
         record = manager._require_run(run_id)
         if projection is not None:
@@ -96,8 +98,12 @@ def build_resources_router(manager: RunManager) -> APIRouter:
                                       detail="Verify the registered native run directory.")
             receipt, code = await asyncio.to_thread(
                 result_receipt, directory, UUID(str(record["hillclimb_run_id"])), daemon=default_daemon(),
+                attempts_after=attempts_after,
             )
-            return JSONResponse(content=receipt, status_code=200 if code == 0 else 503)
+            return JSONResponse(
+                content=receipt, status_code=200 if code == 0 else 503,
+                headers={"Hillclimb-Run-Id": run_id, "Hillclimb-Producer-Run-Id": str(record["hillclimb_run_id"])},
+            )
         if not record["execution_closed"]:
             raise SwarmsHttpError(
                 409,
@@ -194,6 +200,11 @@ def build_resources_router(manager: RunManager) -> APIRouter:
                 code="output_bytes_missing",
                 title="Output bytes missing",
                 detail=f"CAS content for digest {digest_sha256} is missing",
+            )
+        if len(content) != int(row["byte_size"]) or sha256(content).hexdigest() != digest_sha256:
+            raise SwarmsHttpError(
+                500, code="output_integrity_failed", title="Output integrity check failed",
+                detail=f"Stored bytes do not match the receipt for output {output_id}",
             )
         return Response(
             content=content,
@@ -333,6 +344,7 @@ def build_resources_router(manager: RunManager) -> APIRouter:
     @router.post("/v1/skills")
     async def upload_skill_bundle(request: Request) -> JSONResponse:
         import json as _json
+
         from ..request import RequestRefusalError, SkillBundle, SkillNamespace
 
         raw = await request.body()

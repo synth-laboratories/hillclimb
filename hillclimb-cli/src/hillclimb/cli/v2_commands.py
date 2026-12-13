@@ -17,8 +17,14 @@ from ..autoresearch.plan_runner import run_plan_autoresearch
 from ..client import Client, Command, Run, launch as _default_launch
 from ..config_toml import compile_plan_to_daemon_campaign
 from ..config_toml._common import OptimizerConfigError
-from ..config_toml.native_craftax import CRAFTAX_SUITE, ShoalOriginUnknown
+from ..config_toml.native_craftax import (
+    CRAFTAX_SUITE,
+    CraftaxImageReadiness,
+    ShoalOriginUnknown,
+    require_craftax_compiler_image,
+)
 from ..target_admission import require_container_target_capabilities
+from ..typed_errors import live_execution_required
 from ..logs import ExitCode, PreflightCode, PreflightError, exit_code_for_status, open_run_client
 from ..operator_glyph import OperatorError
 from ..request import (
@@ -34,6 +40,7 @@ from ..request import (
     load_run_request,
     plan_run,
 )
+from .craftax_ar import is_craftax_ar_target, run_craftax_ar
 from .follow import _attach, _result
 
 __all__ = [
@@ -54,7 +61,7 @@ def _resolve_launch():
 def apply_cli_v2_overrides(req: RunRequest, arguments: argparse.Namespace) -> RunRequest:
     out = req
     if req.execution_mode is not ExecutionMode.LIVE:
-        raise PreflightError("Only live execution is supported. Set execution_mode='live' in the run request.")
+        raise live_execution_required("Only live execution is supported. Set execution_mode='live' in the run request.", PreflightError)
 
     rseed = getattr(arguments, "random_seed", None)
     if rseed is None:
@@ -161,8 +168,13 @@ def execute_v2_run(
     if project_id is not None and plan.engine_family != "autoresearch":
         raise OperatorError("project_ar_only", "--project is available for AR-SINGLE and AR-SWARM.")
 
-    native_craftax = plan.target is not None and plan.target.suite == CRAFTAX_SUITE
+    native_craftax = (
+        plan.engine_family == "specialty"
+        and plan.target is not None
+        and plan.target.suite == CRAFTAX_SUITE
+    )
     campaign = None
+    craftax_image: CraftaxImageReadiness | None = None
     if native_craftax:
         try:
             campaign = compile_plan_to_daemon_campaign(plan, run_id=run_id, daemon=arguments.daemon)
@@ -170,15 +182,18 @@ def execute_v2_run(
             raise PreflightError(str(error), code=PreflightCode.SHOAL_ORIGIN_UNKNOWN) from error
         except OptimizerConfigError as error:
             raise PreflightError(str(error)) from error
+        craftax_image = require_craftax_compiler_image(campaign)
 
     if getattr(arguments, "dry_run", False):
         projection = plan.to_dict()
         if campaign is not None:
+            assert craftax_image is not None
             projection["native_campaign"] = {
                 "target": CRAFTAX_SUITE,
                 "proposer": "synth-inference",
                 "shoal_origin": campaign["runtime"]["craftax"]["role"]["proxy"]["upstream_origin"],
                 "cap_micros": campaign["cap_micros"],
+                "compiler_image": craftax_image.to_dict(),
             }
         if json_mode or not sys.stdout.isatty():
             _result(projection)
@@ -192,12 +207,17 @@ def execute_v2_run(
     run = Run.locate(run_id, getattr(arguments, "directory", None))
     if plan.engine_family == "autoresearch":
         # The run's operator binds it to the project with the directory it really uses.
-        receipt, _ = run_plan_autoresearch(
-            plan,
-            output_dir=arguments.directory or run.directory,
-            run_id=str(run_id),
-            project_id=project_id,
-        )
+        if is_craftax_ar_target(plan):
+            receipt = run_craftax_ar(
+                plan, run=run, project_id=project_id, detach=arguments.detach,
+            )
+        else:
+            receipt, _ = run_plan_autoresearch(
+                plan,
+                output_dir=run.directory,
+                run_id=str(run_id),
+                project_id=project_id,
+            )
         _result(receipt.to_dict())
         return exit_code_for_status({"status": receipt.status})
 

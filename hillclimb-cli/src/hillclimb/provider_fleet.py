@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -43,6 +44,63 @@ _FALLBACK_CODES = frozenset(
         "delegated_subscription_restricted",
     }
 )
+# Exact direct-provider host allowlist shared with
+# `hillclimb-proxy/src/meter.rs::DIRECT_PROVIDER_HOSTS`.
+# Only these direct upstream providers refuse HTTP 429 before any completion runs.
+# Gateways (`openrouter`, `openai_compat`, `synth`, `shoal`) and unverified hosts
+# (`fireworks`, `together`) are intentionally excluded and stay fail-closed in doubt.
+_DIRECT_PROVIDER_HOSTS = frozenset(
+    {
+        "api.openai.com",
+        "api.anthropic.com",
+        "api.morphllm.com",
+        "api.reflection.ai",
+        "generativelanguage.googleapis.com",
+        "api.groq.com",
+        "api.x.ai",
+        "api.deepseek.com",
+        "api.cerebras.ai",
+        "chatgpt.com",
+    }
+)
+_DIRECT_API_PROVIDERS = frozenset(
+    name
+    for name, auth in provider_auth.PROVIDERS.items()
+    if (urlsplit(auth.default_base_url).hostname or "").lower() in _DIRECT_PROVIDER_HOSTS
+)
+_USAGE_FIELDS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "cost",
+    "cost_micros",
+)
+
+
+class _ZeroChargeSubscriptionError(subscription.SubscriptionError):
+    """Pre-completion refusal proven to carry zero provider charge (releases reservation)."""
+
+
+def _response_reports_usage_or_cost(response: httpx.Response) -> bool:
+    """Return True if an HTTP error response reports any token usage or explicit charge."""
+    if not response.content or not response.content.strip():
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("cost") is not None or payload.get("cost_micros") is not None:
+        return True
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return False
+    return any(usage.get(field) is not None for field in _USAGE_FIELDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,7 +253,12 @@ async def respond(
             except subscription.SubscriptionError as error:
                 settled = True
                 if settle_spend is not None:
-                    settle_spend(claim, route.provider, None)
+                    zero_receipt = (
+                        {"charge_micros": 0}
+                        if claim is not None and isinstance(error, _ZeroChargeSubscriptionError)
+                        else None
+                    )
+                    settle_spend(claim, route.provider, zero_receipt)
                 if on_route is not None:
                     on_route(RouteDecision(route, error.code, error.resets_at))
                 if error.code not in _FALLBACK_CODES:
@@ -262,7 +325,7 @@ async def _api_turn(
     provider = provider_auth.PROVIDERS[route.provider]
     credential = provider_auth.resolve_project_key(provider, project=work_dir)
     if credential is None:
-        raise subscription.SubscriptionError("provider_not_configured")
+        raise _ZeroChargeSubscriptionError("provider_not_configured")
     if route.provider == "anthropic":
         url = f"{provider.default_base_url}/messages"
         headers = provider_auth.auth_headers(provider, credential)
@@ -288,8 +351,13 @@ async def _api_turn(
     except httpx.RequestError:
         raise subscription.SubscriptionError("provider_request_in_doubt") from None
     if response.status_code == 429:
+        resets_at = _retry_at(response)
+        if route.provider in _DIRECT_API_PROVIDERS and not _response_reports_usage_or_cost(response):
+            raise _ZeroChargeSubscriptionError(
+                "provider_quota_exhausted", resets_at=resets_at
+            )
         raise subscription.SubscriptionError(
-            "provider_quota_exhausted", resets_at=_retry_at(response)
+            "provider_quota_exhausted", resets_at=resets_at
         )
     if response.status_code in (401, 403):
         raise subscription.SubscriptionError("provider_auth_failed")

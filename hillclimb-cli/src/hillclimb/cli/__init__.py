@@ -53,6 +53,16 @@ _PREFLIGHT_NEXT_ACTIONS = {
     PreflightCode.RUN_ID_NOT_UUIDV7: "Pass a UUIDv7 run ID, or omit --run-id.",
     PreflightCode.SHOAL_ORIGIN_UNKNOWN: "Set shoal to 'production' or 'staging' in the native_craftax recipe.",
     PreflightCode.SHOAL_GRANT_MISSING: "Export a scoped Shoal grant for the selected deployment in SHOAL_API_KEY.",
+    PreflightCode.CRAFTAX_DOCKER_UNAVAILABLE: (
+        "Start or select the active Docker context and verify `docker info` succeeds, then retry --dry-run."
+    ),
+    PreflightCode.CRAFTAX_IMAGE_UNAVAILABLE: (
+        "Load or build the exact pinned Craftax compiler image in the active Docker context, "
+        "or install a Hillclimb wheel pinned to the local image, then retry --dry-run."
+    ),
+    PreflightCode.CRAFTAX_IMAGE_DIGEST_MISMATCH: (
+        "Stage the exact pinned Craftax compiler image digest in the active Docker context and retry --dry-run."
+    ),
 }
 
 
@@ -192,16 +202,26 @@ def main() -> None:
     except (PreflightError, ValueError, tomllib.TOMLDecodeError) as error:
         preflight = error.code if isinstance(error, PreflightError) else PreflightCode.INVALID_REQUEST
         code = PREFLIGHT_JSON_EXIT_CODES[preflight] if json_requested else int(ExitCode.PREFLIGHT_ERROR)
+        next_action = _PREFLIGHT_NEXT_ACTIONS.get(
+            preflight,
+            f"Check hillclimb {operation} --help and the request file.",
+        )
         if json_requested:
+            body = {
+                "code": preflight.value,
+                "message": _printable(error),
+                "cause": _printable(error),
+                "next_action": next_action,
+            }
+            if isinstance(error, PreflightError) and error.details:
+                body.update(error.details)
             print(json.dumps({"schema_version": f"hillclimb.cli.{operation}.v1",
-                              "error": {"code": preflight.value, "message": _printable(error),
-                                        "cause": _printable(error),
-                                        "next_action": _PREFLIGHT_NEXT_ACTIONS.get(
-                                            preflight,
-                                            f"Check hillclimb {operation} --help and the request file.")},
+                              "error": body,
                               "exit_code": code}), file=sys.stderr)
         else:
-            print(f"hillclimb: {error}", file=sys.stderr)
+            print(f"hillclimb: {_printable(error)}", file=sys.stderr)
+            if preflight in _PREFLIGHT_NEXT_ACTIONS:
+                print(f"hillclimb: next: {next_action}", file=sys.stderr)
         raise SystemExit(code) from error
     except (HillclimbError, OSError, subprocess.SubprocessError) as error:
         code = 75 if json_requested else 1

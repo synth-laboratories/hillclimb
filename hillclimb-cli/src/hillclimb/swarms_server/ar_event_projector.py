@@ -26,8 +26,12 @@ from ..evaluation_progress import (
 )
 from ..objective_measurements import OBJECTIVE_MEASURED
 from ..research_work import RESEARCH_EVENT
-from .checkpoint_artifacts import project_research_evidence, publish_checkpoint_artifacts
+from .checkpoint_artifacts import (
+    project_research_evidence,
+    publish_checkpoint_artifacts,
+)
 from .store import SwarmsStore
+from .store_schema import TERMINAL_SANDBOX_STATES
 from .wire import utc_now_rfc3339
 
 if TYPE_CHECKING:
@@ -35,7 +39,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "_SLOT_PROGRESS_FIELDS",
-    "_close_remaining_slot_sandboxes",
     "_is_num",
     "_is_seed_slot_row",
     "_make_ar_event_handler",
@@ -44,7 +47,6 @@ __all__ = [
 ]
 
 _LOGGER = logging.getLogger(__name__)
-_TERMINAL_SANDBOX_STATES = frozenset({"destroyed", "retained", "stopped", "terminated", "failed"})
 
 _SLOT_PROGRESS_FIELDS = (
     "slot_tag",
@@ -96,33 +98,6 @@ def _sleep_interruptible(live: LiveRun, seconds: float) -> None:
         time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
 
 
-def _close_remaining_slot_sandboxes(
-    store: SwarmsStore,
-    run_id: str,
-    *,
-    exclude_sandbox_id: str,
-    closed_at: str,
-) -> None:
-    """Freeze any non-terminal per-slot sandboxes on run closeout."""
-    for row in store.list_sandboxes(run_id):
-        sb_id = str(row.get("sandbox_id") or "")
-        if not sb_id or sb_id == exclude_sandbox_id:
-            continue
-        if str(row.get("state") or "").strip().lower() in _TERMINAL_SANDBOX_STATES:
-            continue
-        store.upsert_sandbox(
-            run_id=run_id,
-            sandbox_id=sb_id,
-            role=str(row.get("role") or "worker"),
-            state="destroyed",
-            provider=str(row.get("provider") or "local"),
-            created_at=row.get("created_at"),
-            ready_at=row.get("ready_at"),
-            destroyed_at=closed_at,
-            observed_at=closed_at,
-        )
-
-
 def _make_ar_event_handler(
     *,
     store: SwarmsStore,
@@ -152,7 +127,7 @@ def _make_ar_event_handler(
             return
         if expected_role is not None and str(existing.get("role") or "").strip().lower() != expected_role:
             return
-        if str(existing.get("state") or "").strip().lower() in _TERMINAL_SANDBOX_STATES:
+        if str(existing.get("state") or "").strip().lower() in TERMINAL_SANDBOX_STATES:
             return
         now_ts = utc_now_rfc3339()
         store.upsert_sandbox(
@@ -463,12 +438,17 @@ def _make_ar_event_handler(
                         payload=merged_ep.to_payload(),
                     )
         elif kind == "objective_measured":
-            emit_event(run_id, kind=OBJECTIVE_MEASURED, original_kind=kind, payload={
-                key: ev[key] for key in (
-                    "schema_version", "objective_id", "value", "split",
-                    "measurement_kind", "evidence_id", "unit",
-                ) if key in ev
-            })
+            source_seq = ev.get("temper_source_seq")
+            emit_event(
+                run_id, kind=OBJECTIVE_MEASURED, original_kind=kind,
+                payload={
+                    key: ev[key] for key in (
+                        "schema_version", "objective_id", "value", "split",
+                        "measurement_kind", "evidence_id", "unit",
+                    ) if key in ev
+                },
+                extra={"temper_source_seq": source_seq} if type(source_seq) is int else None,
+            )
         elif kind == "slot_progress":
             extra_fields: dict[str, Any] = {
                 k: v for k, v in ev.items()

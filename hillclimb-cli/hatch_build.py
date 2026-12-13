@@ -24,6 +24,7 @@ PLATFORM_TAGS: dict[tuple[str, str], str] = {
 AR_SWARM_QUALIFICATION_ENV = "HILLCLIMB_AR_SWARM_QUALIFICATION"
 
 DAEMON_BINARY_ENV = "HILLCLIMB_DAEMON_BINARY"
+PLATFORM_TAG_ENV = "HILLCLIMB_PLATFORM_TAG"
 SOURCE_COMMIT_ENV = "HILLCLIMB_SOURCE_COMMIT"
 NOTICE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt", "PROVENANCE.md")
 
@@ -108,8 +109,10 @@ def _verify_release_provenance(
 
 
 def _verify_linux_abi(binary: Path, tag: str) -> None:
-    if not tag.startswith("manylinux_2_28"):
+    match = re.fullmatch(r"manylinux_(\d+)_(\d+)_(x86_64|aarch64)", tag)
+    if match is None:
         return
+    max_glibc = (int(match.group(1)), int(match.group(2)))
     try:
         headers = subprocess.check_output(
             ["readelf", "--file-header", "--version-info", str(binary)],
@@ -121,8 +124,8 @@ def _verify_linux_abi(binary: Path, tag: str) -> None:
     if re.search(r"^\s*Machine:\s+" + re.escape(machine) + r"\s*$", headers, re.M) is None:
         raise RuntimeError(f"Native daemon architecture disagrees with {tag}")
     versions = re.findall(r"\bName: GLIBC_(\d+)\.(\d+)", headers)
-    if "Name: GLIBC_PRIVATE" in headers or any((int(major), int(minor)) > (2, 28) for major, minor in versions):
-        raise RuntimeError("Native daemon requires GLIBC symbols newer than the manylinux_2_28 ABI")
+    if "Name: GLIBC_PRIVATE" in headers or any((int(major), int(minor)) > max_glibc for major, minor in versions):
+        raise RuntimeError(f"Native daemon requires GLIBC symbols newer than the {tag} ABI")
 
 
 def _verify_macos_abi(binary: Path, tag: str) -> None:
@@ -163,6 +166,13 @@ class NativeHook(BuildHookInterface):
         if host not in PLATFORM_TAGS:
             raise RuntimeError(f"Unqualified wheel platform: {host}")
         target_tag = PLATFORM_TAGS[host]
+        configured_tag = os.environ.get(PLATFORM_TAG_ENV, "").strip()
+        if configured_tag:
+            expected_arch = "arm64" if host == ("Darwin", "arm64") else host[1]
+            expected_prefix = "macosx_" if host[0] == "Darwin" else "manylinux_"
+            if not (configured_tag.startswith(expected_prefix) and configured_tag.endswith(f"_{expected_arch}")):
+                raise RuntimeError(f"{PLATFORM_TAG_ENV} {configured_tag!r} disagrees with host {host}")
+            target_tag = configured_tag
 
         binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
         receipt = _verify_optional_receipt(

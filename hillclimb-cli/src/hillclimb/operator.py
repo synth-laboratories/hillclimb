@@ -14,8 +14,6 @@ from contextlib import closing
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
-import zstandard
-
 from .client import Client, Command, HillclimbError, Run
 from .visuals import _replace, validate_view, view_lock
 
@@ -72,12 +70,17 @@ class Inspector:
             digest = row.pop("trace_cas_sha256")
             if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
                 raise ValueError("invalid trace digest in ledger")
+            import zstandard
+
             path = self.directory / "cas" / "sha256" / digest[:2] / (digest + ".zst")
-            with (
-                path.open("rb") as raw,
-                zstandard.ZstdDecompressor().stream_reader(raw) as stream,
-            ):
-                data = stream.read(MAX_TRACE_BYTES + 1)
+            try:
+                with (
+                    path.open("rb") as raw,
+                    zstandard.ZstdDecompressor().stream_reader(raw) as stream,
+                ):
+                    data = stream.read(MAX_TRACE_BYTES + 1)
+            except zstandard.ZstdError as error:
+                raise ValueError(f"failed to decompress trace artifact {digest}: {error}") from error
             if len(data) > MAX_TRACE_BYTES:
                 row["detail"] = "Trace exceeds operator read limit"
             elif hashlib.sha256(data).hexdigest() != digest:
@@ -328,7 +331,6 @@ class Operator:
                         OSError,
                         HillclimbError,
                         sqlite3.Error,
-                        zstandard.ZstdError,
                     ) as error:
                         content, success = str(error), False
                     await self.backend.write(

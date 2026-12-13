@@ -76,6 +76,8 @@ class BrowserPanels:
             return {
                 "panel_id": panel_id,
                 "surface": "browser",
+                "presentation": "external_browser",
+                "launch_via": "rex" if rex else "system_browser",
                 "opened": True,
                 "reused": reused,
             }

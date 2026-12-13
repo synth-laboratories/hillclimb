@@ -7,16 +7,21 @@ from dataclasses import replace
 from decimal import Decimal
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 from types import MappingProxyType
 from typing import Optional
 
 from ..autoresearch.sandboxes.placement import SandboxPlacement
-from ..autoresearch.topologies import TOPOLOGIES, get_topology
+from ..autoresearch.topologies import TOPOLOGIES, get_topology, resolve_ar_semantics_version
+from ..autoresearch.topologies.lane_diversity import (
+    LANE_DIVERSITY_TUNING_OPTIONS,
+    SWARM_DIVERSITY_MODE_OPTION,
+)
 from ..launcher import (
     ALGORITHM_CHOICES, GEPA_RELEASE, RELEASE_BUILD, OptimizerType, ReleaseAlgorithmRefusal,
-    algorithm_version, canonical_algorithm, optimizer_type_for, require_shipped_algorithm,
+    algorithm_version, optimizer_type_for, require_shipped_algorithm,
     require_temper_backend,
 )
 from ..program import Program
@@ -68,11 +73,113 @@ __all__ = [
 
 # Shortest useful wave; bounds planned waves so limits, not wave counts, end runs.
 _MIN_WAVE_SECONDS = 60
+# Upper bound for total planned slots (waves * workers) expanded from an explicit evaluations_max limit.
+_MAX_EVAL_DERIVED_SLOTS = 256
+_LOGGER = logging.getLogger(__name__)
 
 
 def _sha256_canonical(doc: Mapping[str, object]) -> str:
     raw = json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _extract_lever_seq(raw: object) -> Optional[list[str]]:
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        cleaned = [str(item) for item in raw if isinstance(item, str) and item.strip()]
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _extract_seed_lever_keys(raw: object) -> Optional[list[str]]:
+    if isinstance(raw, Mapping):
+        nested = raw.get("prompt_fields")
+        if isinstance(nested, Mapping):
+            keys = [str(k) for k in nested if isinstance(k, str) and k.strip()]
+            if keys:
+                return keys
+        keys = [str(k) for k in raw if isinstance(k, str) and k.strip()]
+        if keys:
+            return keys
+    return None
+
+
+def _derive_known_gepa_levers(
+    *,
+    ctrl_opts: Optional[Mapping[str, object]],
+    resolved_wm: object,
+    target_spec: object,
+    raw_target: object,
+    program: Optional[Program],
+) -> Optional[list[str]]:
+    """Derive configured prompt levers from every available Stage A request source."""
+    if ctrl_opts is not None:
+        for opt_source in (
+            ctrl_opts,
+            (
+                ctrl_opts["search"].get("options")
+                if isinstance(ctrl_opts.get("search"), Mapping)
+                else None
+            ),
+        ):
+            if not isinstance(opt_source, Mapping):
+                continue
+            levers = _extract_lever_seq(opt_source.get("prompt_levers"))
+            if levers:
+                return levers
+            raw_single = opt_source.get("prompt_lever")
+            if isinstance(raw_single, str) and raw_single.strip():
+                return [raw_single]
+            policy_mask = opt_source.get("policy_mask")
+            if isinstance(policy_mask, Mapping):
+                levers = _extract_lever_seq(
+                    policy_mask.get("prompt_fields") or policy_mask.get("mutable_levers")
+                )
+                if levers:
+                    return levers
+            levers = _extract_lever_seq(opt_source.get("allowed_prompt_fields"))
+            if levers:
+                return levers
+            for map_key in ("seed_prompts", "seed_candidate"):
+                keys = _extract_seed_lever_keys(opt_source.get(map_key))
+                if keys:
+                    return keys
+
+    mutable_levers = _extract_lever_seq(getattr(resolved_wm, "mutable_levers", None))
+    if mutable_levers:
+        return mutable_levers
+
+    if target_spec is not None:
+        seed_keys = _extract_seed_lever_keys(getattr(target_spec, "seed_policy", None))
+        if seed_keys:
+            return seed_keys
+
+    if raw_target is not None:
+        for attr in ("prompt_levers", "levers"):
+            levers = _extract_lever_seq(getattr(raw_target, attr, None))
+            if levers:
+                return levers
+        for attr in ("seed_policy", "seed_candidate"):
+            keys = _extract_seed_lever_keys(getattr(raw_target, attr, None))
+            if keys:
+                return keys
+
+    if program is not None and getattr(program, "levers", None):
+        prog_levers: list[str] = []
+        for item in program.levers:
+            if getattr(item, "write_mask_axis", None) == "readonly":
+                continue
+            name = (
+                getattr(item, "id", None)
+                or getattr(item, "key", None)
+                or getattr(item, "binding", None)
+            )
+            if isinstance(name, str) and name.strip():
+                prog_levers.append(name)
+        if prog_levers:
+            return prog_levers
+
+    return None
 
 
 def plan_run(
@@ -235,6 +342,66 @@ def plan_run(
         sources["algorithm"] = ResolutionSource.PLANNER_SELECTED
         sources["topology"] = ResolutionSource.PLANNER_SELECTED
 
+    ctrl_opts = ov.controller_options if (ov and ov.controller_options) else None
+    from ..proposer_guidance import (
+        ProposerGuidanceValidationError,
+        resolve_proposer_guidance_conflict,
+    )
+
+    resolved_proposer_guidance = resolve_proposer_guidance_conflict(
+        eff_req.proposer_guidance,
+        ctrl_opts.get("proposer_guidance") if ctrl_opts is not None else None,
+        top_field="proposer_guidance",
+        nested_field="execution_override.controller_options.proposer_guidance",
+    )
+    if resolved_proposer_guidance is not None:
+        if algorithm not in {"gepa", "gepa-ai", "gepa_ai"}:
+            raise ProposerGuidanceValidationError(
+                f"proposer_guidance is only supported for gepa (resolved algorithm: {algorithm!r})",
+                code="proposer_guidance_unsupported_algorithm",
+                field="proposer_guidance",
+            )
+        known_levers = _derive_known_gepa_levers(
+            ctrl_opts=ctrl_opts,
+            resolved_wm=pre.resolved_wm,
+            target_spec=pre.target_spec,
+            raw_target=aff.target,
+            program=program,
+        )
+        locked = set(pre.resolved_wm.locked_levers)
+        if known_levers is not None:
+            resolved_proposer_guidance.validate(
+                allowed_levers=[lever for lever in known_levers if lever not in locked],
+                field="proposer_guidance",
+            )
+        elif locked_guidance := sorted(locked.intersection(resolved_proposer_guidance.levers)):
+            raise ProposerGuidanceValidationError(
+                f"proposer_guidance.levers contains locked lever(s) {locked_guidance!r}",
+                code="proposer_guidance_unknown_lever",
+                field="proposer_guidance.levers",
+            )
+        sources["proposer_guidance"] = ResolutionSource.CALLER_EXPLICIT
+    ar_semantics_version: Optional[str] = None
+    if optimizer_type is OptimizerType.AUTORESEARCH:
+        try:
+            ar_semantics_version = resolve_ar_semantics_version(topology, ctrl_opts)
+        except ValueError as exc:
+            raise RequestRefusalError(
+                str(exc),
+                code="conflicting_constraints",
+                field="execution_override.controller_options.swarm_diversity_mode",
+            ) from exc
+    elif ctrl_opts is not None:
+        disallowed = sorted(
+            k for k in (SWARM_DIVERSITY_MODE_OPTION, *LANE_DIVERSITY_TUNING_OPTIONS) if k in ctrl_opts
+        )
+        if disallowed:
+            raise RequestRefusalError(
+                f"execution_override.controller_options keys {disallowed} require optimizer_type='autoresearch'",
+                code="conflicting_constraints",
+                field="execution_override.controller_options",
+            )
+
     try:
         require_shipped_algorithm(algorithm, experimental=eff_req.experimental)
         if engine_family == "autoresearch":
@@ -320,13 +487,36 @@ def plan_run(
         # Waves are only a loose upper bound; wall time, spend and plateau end the run.
         # Sizing waves by the slot *timeout* starved runs (2400s / 930s = 2 waves).
         planned_waves = max(1, pre.wall_seconds // _MIN_WAVE_SECONDS)
-        sources["schedule.planned_waves"] = ResolutionSource.PLANNER_SELECTED
     else:
         wall_waves = max(1, int((pre.wall_seconds - 20) // _MIN_WAVE_SECONDS))
         eff_b = budget_usd if eff_req.execution_mode is ExecutionMode.LIVE else 2.0
         cost_waves = max(1, int(eff_b // max(0.05, workers * 0.03)))
         planned_waves = max(1, min(wall_waves, max(2, cost_waves)))
-        sources["schedule.planned_waves"] = ResolutionSource.PLANNER_SELECTED
+    eval_slots_truncation_notice: str | None = None
+    if lim.evaluations_max is not None and lim.evaluations_max > 0:
+        candidate_evals = max(1, lim.evaluations_max - 1)
+        eff_workers = max(1, workers)
+        max_eval_waves = max(1, _MAX_EVAL_DERIVED_SLOTS // eff_workers)
+        requested_eval_waves = math.ceil(candidate_evals / eff_workers)
+        eval_waves = min(max_eval_waves, requested_eval_waves)
+        planned_waves = max(planned_waves, eval_waves)
+        planned_slots = planned_waves * eff_workers
+        if requested_eval_waves > max_eval_waves and planned_slots < candidate_evals:
+            eval_slots_truncation_notice = (
+                f"planned_slots_truncated={planned_slots}/{candidate_evals} "
+                f"(cap={_MAX_EVAL_DERIVED_SLOTS})"
+            )
+            _LOGGER.warning(
+                "Planner capped planned candidate slots to %d of %d requested by evaluations_max=%d "
+                "(workers=%d, planned_waves=%d, cap=%d)",
+                planned_slots,
+                candidate_evals,
+                lim.evaluations_max,
+                eff_workers,
+                planned_waves,
+                _MAX_EVAL_DERIVED_SLOTS,
+            )
+    sources["schedule.planned_waves"] = ResolutionSource.PLANNER_SELECTED
 
     fast_cands = [c.model_id for c in pre.surviving_models if c.tier == "fast"] or [
         pre.surviving_models[0].model_id
@@ -334,16 +524,24 @@ def plan_run(
     bal_cands = [c.model_id for c in pre.surviving_models if c.tier == "balanced"] or fast_cands
     strong_cands = [c.model_id for c in pre.surviving_models if c.tier == "strong"] or bal_cands
 
+    default_effort = (
+        ov.reasoning_effort
+        if (ov and ov.reasoning_effort)
+        else (
+            "low"
+            if pre.posture is Posture.FAST
+            else ("high" if pre.posture is Posture.MAX_REWARD else "medium")
+        )
+    )
     if ov and ov.model_pool:
         pool = ov.model_pool
-        effort = ov.reasoning_effort or "medium"
         roster = RoleModelRoster(
             explorer_fast=pool[0],
             author_balanced=pool[min(1, len(pool) - 1)],
             synthesizer_strong=pool[-1],
             verifier_judge=pool[-1],
             model_pool=pool,
-            reasoning_effort=effort,
+            reasoning_effort=default_effort,
         )
         sources["role_models"] = ResolutionSource.EXECUTION_OVERRIDE
     else:
@@ -355,22 +553,13 @@ def plan_run(
         synth_m = bal_cands[0] if frugal_mode else strong_cands[0]
         judge_m = author_m if frugal_mode else strong_cands[0]
         pool = tuple(dict.fromkeys((explorer_m, author_m, synth_m)))
-        effort = (
-            ov.reasoning_effort
-            if (ov and ov.reasoning_effort)
-            else (
-                "low"
-                if pre.posture is Posture.FAST
-                else ("high" if pre.posture is Posture.MAX_REWARD else "medium")
-            )
-        )
         roster = RoleModelRoster(
             explorer_fast=explorer_m,
             author_balanced=author_m,
             synthesizer_strong=synth_m,
             verifier_judge=judge_m,
             model_pool=pool,
-            reasoning_effort=effort,
+            reasoning_effort=default_effort,
         )
         sources["role_models"] = ResolutionSource.PLANNER_SELECTED
 
@@ -493,6 +682,7 @@ def plan_run(
         f"engine={engine_family}/{algorithm}"
         + (f" topology={topology}" if topology else "")
         + f" schedule={workers}w x {planned_waves} waves x {slot_timeout}s"
+        + (f" notice={eval_slots_truncation_notice}" if eval_slots_truncation_notice else "")
         + f" posture={pre.posture.value} budget=${pre.cost_money.amount}"
         + f" sandbox={pre.sandbox_backend}/{placement.topology}"
     )
@@ -562,6 +752,13 @@ def plan_run(
         rationale=rationale,
         request=eff_req,
         model_routes=model_routes,
+        ar_semantics_version=ar_semantics_version,
+        proposer_guidance=resolved_proposer_guidance,
+        proposer_guidance_sha256=(
+            resolved_proposer_guidance.sha256()
+            if resolved_proposer_guidance is not None
+            else None
+        ),
     )
     plan_digest = _sha256_canonical(provisional.to_body_dict())
     return replace(provisional, plan_digest_sha256=plan_digest)

@@ -477,9 +477,11 @@ byId("metric").addEventListener("change", (event) => {
 render(state);
 
 async function refresh() {
+  const request = new AbortController();
+  const deadline = setTimeout(() => request.abort(), 8000);
   try {
     const query = new URLSearchParams({cursor: current.cursor, revision: current.revision});
-    const response = await fetch(`./snapshot?${query}`, {cache: "no-store"});
+    const response = await fetch(`./snapshot?${query}`, {cache: "no-store", signal: request.signal});
     if (response.status === 204) {
       setLiveStatus();
       return;
@@ -488,8 +490,10 @@ async function refresh() {
     if (!response.ok) throw new Error(data.error);
     render(data);
   } catch (error) {
-    setStatus(`Disconnected · ${error.message}`, true);
+    const reason = request.signal.aborted ? "Panel request timed out" : error.message;
+    setStatus(`Disconnected · ${reason}`, true);
   } finally {
+    clearTimeout(deadline);
     setTimeout(refresh, 1500);
   }
 }

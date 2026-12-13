@@ -4,24 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
-from importlib.util import find_spec
 import json
 import logging
 import re
-import os
-from pathlib import Path
 import sqlite3
 import threading
 import time
 from collections.abc import AsyncGenerator, Mapping
+from contextlib import nullcontext
+from importlib.util import find_spec
+from pathlib import Path
 from typing import Any
+from uuid import UUID
 
-from ..autoresearch.temper_checkpoint import CHECKPOINT_FILE
-from ..research_work import BOARD_NAME, RESEARCH_EVENT, ResearchBoard, snapshot_view
-from ..autoresearch.sandboxes.docker_sb import recover_docker_leases
-from ..client import Client, HillclimbError
-from ..launcher import OptimizerType, ReleaseAlgorithmRefusal, algorithm_version, require_shipped_algorithm
+from ..autoresearch.role_roster import RoleModelRoster
+from ..launcher import (
+    OptimizerType,
+    ReleaseAlgorithmRefusal,
+    algorithm_version,
+    require_shipped_algorithm,
+)
 from ..objectives import parse_objective_declaration
+from ..operator_glyph import OperatorError, read_fold
+from ..operator_projects import show_project
 from ..request import (
     DEFAULT_SANDBOX_BACKENDS,
     RUN_REQUEST_SCHEMA_V2,
@@ -33,35 +38,42 @@ from ..request import (
     plan_run,
     run_request_from_mapping,
 )
-from ..sdk.campaign import Campaign
+from ..research_work import BOARD_NAME, RESEARCH_EVENT, ResearchBoard, snapshot_view
 from .catalog import (
     DEFAULT_LOCAL_PROFILE,
     build_launch_choices_payload,
     optimizer_type_for_name,
 )
+from .checkpoint_artifacts import project_research_evidence
+from .execution_recovery import recover_executions
 from .executor import (
+    EventStreamCursor,
     LiveRun,
     SwarmsServerConfig,
     execute_run_worker,
-    parse_last_event_seq,
     parse_positive_usd,
     resolve_plan,
     validate_launch_body,
 )
-from .limit_watchdog import LimitWatchdog, enforce_run_limits, stop_run_for_limit
-from .checkpoint_artifacts import project_research_evidence
+from .limit_watchdog import (
+    LimitWatchdog,
+    enforce_run_limits,
+    stop_run_for_limit,
+)
 from .store import SwarmsStore
-from .temper_boxes_store import TemperBoxFiring, TemperBoxStore
-from .temper_evaluator import TemperBoxEvaluationResult, evaluate_run_temper_boxes
-from ..temper_boxes import WakeAgentIntent
+from .temper_boxes_store import TemperBoxStore
+from .temper_evaluator import (
+    ROUTE_RUN_INBOX,
+    TemperBoxEvaluationResult,
+    evaluate_run_temper_boxes,
+)
+from .temper_firing import FiringProjectionError
 from .wire import (
     LOCAL_PROVIDER,
     SwarmsHttpError,
     build_control_receipt,
     build_run_event,
     build_run_labels,
-    build_run_limits,
-    build_run_message,
     build_run_milestone,
     build_run_snapshot,
     build_run_wait,
@@ -130,21 +142,17 @@ class RunManager:
                     try:
                         closeout = self.store.publish_closeout(run_id, recovering=True)
                     except (OSError, ValueError) as error:
-                        _LOGGER.warning("Could not recover gateway closeout for %s: %s", run_id, error)
+                        self._mark_owner_unavailable(run_id, f"Staged closeout could not be verified: {error}")
                     else:
-                        if closeout is not None:
-                            self._observe_closeout(closeout)
-                for run_id, leases in self.store.interrupted_docker_leases().items():
-                    if recover_docker_leases(run_id, leases):
-                        settlement = self.store.settle_recovered_docker_run(run_id)
-                        if settlement is not None:
-                            self._observe_closeout(settlement)
-                for run_id in self.store.interrupted_executions():
-                    if not (
-                        self._recover_native_execution(run_id, state_dir)
-                        or self._recover_temper_execution(run_id, state_dir)
-                    ):
-                        self._mark_owner_unavailable(run_id, "Gateway restarted before execution closed")
+                        if closeout is None:
+                            self._mark_owner_unavailable(run_id, "Staged closeout has no matching execution owner")
+                        else:
+                            self._observe_committed_event(closeout)
+                for run_id, detail in self._project_pending_temper_firings().items():
+                    self._mark_owner_unavailable(run_id, detail)
+                for run_id in self._deliver_research_messages():
+                    self._mark_owner_unavailable(run_id, "Accepted research guidance could not be recovered")
+                recover_executions(self, state_dir)
                 self._recover_research_snapshots(state_dir)
             except BaseException:
                 if self._owns_box_store:
@@ -185,8 +193,8 @@ class RunManager:
                 return
             now_ms = utc_now_ms()
             enforce_run_limits(
-                live_runs=dict(self._live), get_run=self.store.get_run, update_run=self.store.update_run,
-                emit_event=self._emit_event, now_ms=now_ms,
+                live_runs=dict(self._live), get_run=self.store.get_run, commit_stop=self.store.commit_limit_stop,
+                observe_stop=self._observe_committed_event, now_ms=now_ms,
             )
             for run_id, live in self._live.items():
                 if not live.pause_event.is_set() or live.stop_event.is_set() or not live.dispatch_guarded:
@@ -194,13 +202,11 @@ class RunManager:
                 with live.dispatch_lock:
                     if live.active_dispatches:
                         continue
-                    record = self.store.get_run(run_id)
-                    pause = record.get("pause") if record else None
-                    if not isinstance(pause, Mapping) or pause.get("drained_at_ms") is not None:
-                        continue
-                    drained = {**pause, "drained_at_ms": now_ms}
-                    if self.store.update_run(run_id, only_open=True, pause=drained):
-                        self._emit_event(run_id, kind="run.pause_drained", payload={"pause": drained})
+                    drained = self.store.commit_pause_drain(run_id, drained_at_ms=now_ms)
+                if drained is not None:
+                    self._observe_committed_event(drained)
+        self._project_pending_temper_firings()
+        self._deliver_research_messages()
         self._tick_temper_boxes()
 
     def _record_worker_wall_expiry(self, run_id: str) -> None:
@@ -210,10 +216,12 @@ class RunManager:
                 return
             record = self.store.get_run(run_id)
             if record is not None and not record["execution_closed"]:
-                stop_run_for_limit(
+                event = stop_run_for_limit(
                     live, record, "wall_time_seconds_max",
-                    update_run=self.store.update_run, emit_event=self._emit_event, now_ms=utc_now_ms(),
+                    commit_stop=self.store.commit_limit_stop, now_ms=utc_now_ms(),
                 )
+                if event is not None:
+                    self._observe_committed_event(event)
 
     def _tick_temper_boxes(self, *, now_epoch_s: float | None = None) -> None:
         if self._shutting_down:
@@ -238,78 +246,73 @@ class RunManager:
                 return TemperBoxEvaluationResult(run_id=run_id, evaluated_count=0)
             self._evaluating_temper_runs.add(run_id)
         try:
-            return evaluate_run_temper_boxes(
+            result = evaluate_run_temper_boxes(
                 store=self.store,
                 box_store=self.box_store,
                 run_id=run_id,
                 emit_event=self._emit_event,
-                deliver_inbox_wake=self._deliver_temper_inbox_wake,
                 trigger_event_id=trigger_event_id,
                 now_epoch_s=now_epoch_s,
             )
+            if result.firings:
+                self._project_pending_temper_firings()
+                self._deliver_research_messages(run_id)
+            return result
         finally:
             with self._temper_eval_lock:
                 self._evaluating_temper_runs.discard(run_id)
 
-    def _deliver_temper_inbox_wake(
-        self,
-        run_id: str,
-        *,
-        firing: TemperBoxFiring,
-        wake: WakeAgentIntent,
-    ) -> None:
-        record = self.store.get_run(run_id)
-        if record is None:
-            return
-        msg_id = new_wire_id("msg")
-        recipient = firing.recipient_id
-        if re.fullmatch(r"worker-\d+", recipient):
-            recipient = f"lane:{recipient}"
+    def _project_pending_temper_firings(self) -> dict[str, str]:
+        """Move committed box firings to the gateway before retiring their outbox rows."""
+        failures: dict[str, str] = {}
         with self._lock:
-            self.store.append_message(
-                run_id=run_id,
-                message_id=msg_id,
-                thread_id=str(record["thread_id"]),
-                author="temper_box",
-                kind="directive",
-                body={
-                    "kind": "available",
-                    "text": wake.prompt,
-                    "firing_id": firing.firing_id,
-                    "box_id": firing.box_id,
-                    "recipient_id": firing.recipient_id,
-                },
-                state={"kind": "accepted"},
-            )
-            live = self._live.get(run_id)
-            research_dir = self.config.state_dir.resolve() / "runs" / run_id
-            if (research_dir / BOARD_NAME).is_file():
-                ResearchBoard(research_dir).publish(
-                    f"temper:{firing.firing_id}", wake.prompt, recipient=recipient, sender="temper_box",
-                )
-            elif live is not None:
-                live.steering_messages.append(wake.prompt)
-        self._emit_event(
-            run_id,
-            kind="run.message.accepted",
-            original_kind="run.message.accepted",
-            payload={
-                "message_id": msg_id,
-                "state": {"kind": "accepted"},
-                "author": "temper_box",
-                "firing_id": firing.firing_id,
-                "box_id": firing.box_id,
-                "recipient_id": firing.recipient_id,
-            },
-        )
+            if self._shutting_down:
+                return failures
+            for row in self.box_store.pending_firing_projections():
+                run_id = row.run_id
+                if run_id in failures:
+                    continue
+                try:
+                    pending = row.decode()
+                    firing = pending.firing
+                    assert run_id is not None
+                    record = self.store.get_run(run_id)
+                    if record is None:
+                        continue
+                    wake_text = firing.payload.get("wake_prompt") if firing.route == ROUTE_RUN_INBOX else None
+                    inbox_recipient = None
+                    if wake_text is not None and self._has_research_inbox(run_id, record["algorithm"]):
+                        inbox_recipient = firing.recipient_id
+                        if re.fullmatch(r"worker-\d+", inbox_recipient):
+                            inbox_recipient = f"lane:{inbox_recipient}"
+                    projected = self.store.project_temper_firing(
+                        run_id, event_payload=pending.event_payload(), observed_at=firing.created_at,
+                        thread_id=record["thread_id"], wake_text=wake_text, inbox_recipient=inbox_recipient,
+                    )
+                except FiringProjectionError as error:
+                    _LOGGER.warning("Temper Box firing %s remains pending: %s", row.firing_id, error)
+                    if run_id is not None:
+                        failures[run_id] = f"Temper Box firing recovery refused: {error}"
+                    continue
+                if projected:
+                    if wake_text is not None and inbox_recipient is None and (live := self._live.get(run_id)):
+                        live.steering_messages.append(wake_text)
+                    self._notify(run_id)
+                self.box_store.acknowledge_firing_projection(firing.firing_id)
+        return failures
 
-    def _observe_closeout(self, event: Mapping[str, Any]) -> None:
+    def _has_research_inbox(self, run_id: str, algorithm: str) -> bool:
+        return algorithm in {"autoresearch", "autoresearch-swarms", "ar-single", "ar-swarm"} or (
+            self.store.state_dir / "runs" / run_id / BOARD_NAME
+        ).is_file()
+
+    def _observe_committed_event(self, event: Mapping[str, Any]) -> None:
         run_id = str(event["run_id"])
         self._notify(run_id)
         self.evaluate_temper_boxes(run_id, trigger_event_id=str(event["event_id"]))
 
-    def _mark_owner_unavailable(self, run_id: str, detail: str) -> None:
-        if self.store.mark_execution_in_doubt(run_id, detail):
+    def _mark_owner_unavailable(self, run_id: str, detail: str, *, owner_id: str | None = None) -> None:
+        if self.store.mark_execution_in_doubt(run_id, detail, owner_id=owner_id):
             self._notify(run_id)
             self.evaluate_temper_boxes(run_id, trigger_event_id=f"in_doubt:{run_id}")
 
@@ -359,7 +362,7 @@ class RunManager:
     def _clear_live(self, run_id: str) -> None:
         with self._lock:
             try:
-                self._mark_owner_unavailable(run_id, "Worker exited before execution closed")
+                self._mark_owner_unavailable(run_id, "Worker exited before execution closed", owner_id=self._owner_id)
             finally:
                 self._live.pop(run_id, None)
                 self._close_if_drained()
@@ -454,131 +457,10 @@ class RunManager:
         return row
 
     def _enqueue_and_start_run(
-        self,
-        *,
-        record: Mapping[str, Any],
-        run_id: str,
-        sandbox_id: str,
-        sandbox_provider: str,
-        now: str,
-        is_loopback: bool,
-        idempotency_key: str | None,
-        req_hash: str,
-        resolved_plan: Any = None,
-    ) -> dict[str, Any]:
-        self.store.upsert_sandbox(
-            run_id=run_id, sandbox_id=sandbox_id, role="worker", state="ready",
-            provider=sandbox_provider, created_at=now, ready_at=now, observed_at=now,
-        )
-        self.store.upsert_task(run_id, "seed", "queued")
-        self._emit_event(run_id, kind="run.queued", original_kind="queued")
-        snapshot = build_run_snapshot(record)
-        if idempotency_key:
-            self.store.save_idempotency_once("POST:/v1/runs", idempotency_key, req_hash, 201, snapshot)
+        self, *, run_id: str, sandbox_id: str, is_loopback: bool, resolved_plan: Any = None,
+    ) -> None:
+        self._notify(run_id)
         self._start_worker(LiveRun(run_id=run_id), sandbox_id, is_loopback, resolved_plan)
-        return snapshot
-
-    def _recover_temper_execution(self, run_id: str, state_dir: Path) -> bool:
-        """Resume an in-process Temper-path AR run from its last checkpoint."""
-        record = self.store.get_run(run_id)
-        run_dir = state_dir / "runs" / run_id
-        if record is None or not (run_dir / CHECKPOINT_FILE).is_file():
-            return False
-        v2_body = (record.get("config") or {}).get("run_request_v2")
-        if not isinstance(v2_body, Mapping):
-            return False
-        sandbox = self.store.list_sandboxes(run_id)
-        if len(sandbox) != 1:
-            return False
-        if not self.store.adopt_temper_execution(run_id, self._owner_id):
-            return False
-        live = LiveRun(run_id=run_id, resume_checkpoint=True)
-        if record["state"] in {"pausing", "paused"}:
-            live.pause_event.set()
-        if record["state"] == "cancelling":
-            live.stop_event.set()
-        is_loopback = str(v2_body.get("execution_mode", "")) in {"loopback", "synthetic"}
-        self._emit_event(
-            run_id, kind="run.execution_recovered",
-            payload={"backend": "temper", "recovery": "checkpoint"},
-        )
-        self._start_worker(live, str(sandbox[0]["sandbox_id"]), is_loopback, None)
-        return True
-
-    def _recover_native_execution(self, run_id: str, state_dir: Path) -> bool:
-        lease = self.store.native_daemon(run_id)
-        record = self.store.get_run(run_id)
-        if lease is None or record is None:
-            return False
-        socket_path, pid = lease
-        sandbox = self.store.list_sandboxes(run_id)
-        if len(sandbox) != 1:
-            return False
-        uuid = str(record["hillclimb_run_id"])
-        reopened = False
-        try:
-            campaign = Campaign.attach(uuid, directory=state_dir / "runs" / run_id, socket_path=socket_path)
-            if campaign.ledger_rows("SELECT run_id FROM runs") != [{"run_id": uuid}]:
-                return False
-            try:
-                with Client(campaign.run, timeout=0.5) as client:
-                    status = client.status()
-            except HillclimbError:
-                status = self._reopen_verified_native_checkpoint(campaign, pid, record["state"])
-                reopened = True
-            if status.get("run_id") != uuid:
-                return False
-            observed_pid = status.get("pid")
-            if type(observed_pid) is not int or observed_pid <= 0 or (not reopened and observed_pid != pid):
-                return False
-        except (HillclimbError, OSError, ValueError, sqlite3.Error):
-            return False
-        if not self.store.adopt_native_execution(run_id, self._owner_id, previous_pid=pid, pid=observed_pid):
-            return False
-        live = LiveRun(
-            run_id=run_id, native_campaign=campaign,
-            native_wall_policy=status.get("gateway_wall_policy") is True,
-        )
-        if status.get("status") not in {"completed", "cancelled"}:
-            if record["state"] in {"pausing", "paused"}:
-                live.pause_event.set()
-            if record["state"] == "cancelling":
-                live.stop_event.set()
-        payload = {"backend": "native_daemon"}
-        if reopened:
-            payload["recovery"] = "checkpoint"
-        self._emit_event(run_id, kind="run.execution_recovered", payload=payload)
-        self._start_worker(live, str(sandbox[0]["sandbox_id"]), False, None)
-        return True
-
-    @staticmethod
-    def _reopen_verified_native_checkpoint(
-        campaign: Campaign, previous_pid: int, gateway_state: str,
-    ) -> dict[str, object]:
-        if previous_pid <= 0:
-            raise HillclimbError("Native daemon lease has no verifiable process identity")
-        try:
-            os.kill(previous_pid, 0)
-        except ProcessLookupError:
-            pass
-        else:
-            raise HillclimbError("Recorded daemon process still exists")
-        status = campaign._read_durable_status()
-        saved_state = status.get("status")
-        if (
-            saved_state not in {"running", "completed", "cancelled"}
-            or (saved_state == "running" and gateway_state != "running")
-            or "pending" not in status or status["pending"] is not None
-            or any(type(status.get(field)) is not int or status[field] != 0 for field in (
-                "batch_remaining", "reserved_micros", "in_doubt_micros", "unknown_cost_ops",
-            ))
-        ):
-            raise HillclimbError("Native checkpoint has an unsettled effect or unconfirmed state")
-        [config] = campaign.ledger_rows("SELECT config_json FROM runs")
-        payload = json.loads(config["config_json"])
-        if not isinstance(payload, dict):
-            raise HillclimbError("Native checkpoint config is not an object")
-        return campaign._reopen_native_daemon(payload)
 
     def _start_worker(
         self, live: LiveRun, sandbox_id: str, is_loopback: bool, resolved_plan: Any,
@@ -589,16 +471,20 @@ class RunManager:
             kwargs={
                 "config": self.config, "store": self.store, "emit_event": self._emit_event,
                 "notify": self._notify, "on_done": self._clear_live, "run_id": run_id,
+                "owner_id": self._owner_id,
                 "sandbox_id": sandbox_id, "live": live, "is_loopback": is_loopback,
                 "step_delay": self.config.tick_delay_seconds, "resolved_plan": resolved_plan,
                 "record_worker_wall_expiry": self._record_worker_wall_expiry,
-                "on_closeout": self._observe_closeout,
+                "on_closeout": self._observe_committed_event,
             },
             name=f"hillclimb-run-{run_id[:12]}",
             daemon=True,
         )
         live.thread = worker
         with self._lock:
+            record = self._require_run(run_id)
+            if record["execution_closed"]:
+                return
             self._live[run_id] = live
             try:
                 worker.start()
@@ -610,7 +496,7 @@ class RunManager:
         self, body: Mapping[str, Any],
     ) -> tuple[RunRequest, ResolvedRunPlan, bool]:
         try:
-            v2_req = run_request_from_mapping(body)
+            v2_req = run_request_from_mapping({key: value for key, value in body.items() if key != "project_id"})
             if not self.config.loopback and v2_req.execution_mode is not ExecutionMode.LIVE:
                 raise SwarmsHttpError(422, code="live_execution_required", title="Live execution required", detail="Only live execution is supported for new runs.")
             if self.config.loopback and v2_req.execution_mode is ExecutionMode.LIVE:
@@ -650,6 +536,30 @@ class RunManager:
 
         return v2_req, resolved_plan, is_loopback
 
+    def _admit_temper_project(
+        self, body: Mapping[str, Any], plan: ResolvedRunPlan,
+    ) -> tuple[str | None, dict[str, object] | None]:
+        if "project_id" not in body:
+            return None, None
+        supplied = body["project_id"]
+        try:
+            if plan.engine_family != "autoresearch" or not isinstance(supplied, str):
+                raise ValueError("project_id requires an autoresearch request with a UUID")
+            project_id = UUID(supplied)
+            if project_id.int == 0 or str(project_id) != supplied:
+                raise ValueError("project_id must be a canonical nonzero UUID")
+            project = show_project(read_fold(include_runs=False), project_id, local=True)
+            if project["status"] != "active":
+                raise ValueError(f"Project {project_id} is inactive")
+            autoresearch = project.get("config", {}).get("autoresearch")
+            role_models = autoresearch.get("role_models") if isinstance(autoresearch, Mapping) else None
+            roster = RoleModelRoster.from_mapping(role_models).to_dict() if role_models is not None else None
+        except (ValueError, OperatorError) as error:
+            raise SwarmsHttpError(
+                422, code="temper_project_refused", title="Temper project refused", detail=str(error),
+            ) from error
+        return str(project_id), roster
+
     def preflight_run(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Resolve the launch plan without entering the idempotency or execution paths."""
         result: dict[str, Any] = {"schema_version": "synth.run-preflight.v1"}
@@ -662,6 +572,7 @@ class RunManager:
                     detail=f"Local preflight requires schema_version={RUN_REQUEST_SCHEMA_V2!r}.",
                 )
             _, plan, _ = self._resolve_v2_launch(body)
+            project_id, roster = self._admit_temper_project(body, plan)
         except SwarmsHttpError as refusal:
             if refusal.status != 422:
                 raise
@@ -679,6 +590,7 @@ class RunManager:
             "admissible": True,
             "refusals": [],
             "resolved_plan": plan.to_dict(),
+            **({"project_id": project_id, "operator_roster": roster} if project_id else {}),
         }
 
     def launch_run(
@@ -716,6 +628,7 @@ class RunManager:
 
         if body.get("schema_version") == RUN_REQUEST_SCHEMA_V2:
             v2_req, resolved_plan, is_loopback = self._resolve_v2_launch(body)
+            project_id, roster = self._admit_temper_project(body, resolved_plan)
             run_uuid = new_uuid7()
             run_id, thread_id, sandbox_id = new_wire_id("run"), new_wire_id("thr"), new_wire_id("sbx")
             now = utc_now_rfc3339()
@@ -744,7 +657,9 @@ class RunManager:
                 else ["stage2_system"] if resolved_plan.engine_family == "specialty" else ["policy"]
             )
             config_doc = {
-                "schema_version": RUN_REQUEST_SCHEMA_V2, "run_request_v2": dict(body),
+                "schema_version": RUN_REQUEST_SCHEMA_V2,
+                "run_request_v2": {key: value for key, value in body.items() if key != "project_id"},
+                "project_id": project_id, "operator_roster": roster,
                 "resolved_plan": resolved_plan.to_dict(), "profile": run_profile,
                 "optimizer_type": opt_type_val, "topology": resolved_plan.topology or "single",
                 "algorithm": resolved_plan.algorithm, "workers": resolved_plan.workers,
@@ -752,7 +667,7 @@ class RunManager:
                 "levers": list(resolved_plan.write_mask.mutable_levers or default_levers),
                 "sensors": [m["sensor_id"] for m in objs] or ["reward"],
             }
-            record = self.store.create_run({
+            snapshot = self.store.admit_run({
                 "run_id": run_id, "hillclimb_run_id": str(run_uuid), "thread_id": thread_id,
                 "state": "queued", "profile": run_profile,
                 "topology": resolved_plan.topology or "single",
@@ -774,17 +689,11 @@ class RunManager:
                     "plan_digest_sha256": resolved_plan.plan_digest_sha256, "loopback": is_loopback,
                 },
                 "menu_revision": "v2", "created_at": now,
-            }, owner_id=self._owner_id)
-            snapshot = self._enqueue_and_start_run(
-                record=record,
-                run_id=run_id,
-                sandbox_id=sandbox_id,
+            }, owner_id=self._owner_id, sandbox_id=sandbox_id,
                 sandbox_provider="loopback" if is_loopback else resolved_plan.sandbox_backend,
-                now=now,
-                is_loopback=is_loopback,
-                idempotency_key=idempotency_key,
-                req_hash=req_hash,
-                resolved_plan=resolved_plan,
+                idempotency_key=idempotency_key, request_hash=req_hash)
+            self._enqueue_and_start_run(
+                run_id=run_id, sandbox_id=sandbox_id, is_loopback=is_loopback, resolved_plan=resolved_plan,
             )
             return 201, snapshot, False
 
@@ -850,7 +759,7 @@ class RunManager:
         }
         if declared_objectives:
             config_doc["objectives"] = declared_objectives
-        record = self.store.create_run(
+        snapshot = self.store.admit_run(
             {
                 "run_id": run_id,
                 "hillclimb_run_id": str(run_uuid),
@@ -886,13 +795,11 @@ class RunManager:
                 "menu_revision": str(menu_revision),
                 "created_at": now,
             },
-            owner_id=self._owner_id,
-        )
-        snapshot = self._enqueue_and_start_run(
-            record=record, run_id=run_id, sandbox_id=sandbox_id,
+            owner_id=self._owner_id, sandbox_id=sandbox_id,
             sandbox_provider="loopback" if is_loopback else "local",
-            now=now, is_loopback=is_loopback, idempotency_key=idempotency_key, req_hash=req_hash,
+            idempotency_key=idempotency_key, request_hash=req_hash,
         )
+        self._enqueue_and_start_run(run_id=run_id, sandbox_id=sandbox_id, is_loopback=is_loopback)
         return 201, snapshot, False
 
     def pause_run(
@@ -931,26 +838,21 @@ class RunManager:
                     "requested_at_ms": now_ms, "drained_at_ms": None, "mode": "warm",
                 } if paused else None
                 with live.dispatch_lock:
-                    updated = self.store.update_run(
-                        run_id, only_open=True, state="paused" if paused else "running",
-                        pause=pause,
-                        control={"operation_id": op_id, "command": command, "state": "accepted"},
+                    committed = self.store.commit_dispatch_control(
+                        run_id, operation_id=op_id, paused=paused, pause=pause,
+                        observed_at_ms=now_ms, idempotency_key=idempotency_key,
                     )
-                    if updated is not None:
+                    if committed is not None:
                         if paused:
                             live.pause_event.set()
                         else:
                             live.pause_event.clear()
-                if updated is not None:
-                    record = updated
-                    kind = "paused" if paused else "resumed"
-                    self._emit_event(
-                        run_id, kind=f"run.{kind}", original_kind=kind,
-                        payload={"revision": int(record["limits_revision"]), "at_ms": now_ms, "pause": pause},
-                    )
-                    state, reason = "accepted", f"{command} requested"
-                else:
-                    record = self._require_run(run_id)
+                if committed is not None:
+                    receipt, event = committed
+                    self._notify(run_id)
+                    self.evaluate_temper_boxes(run_id, trigger_event_id=str(event["event_id"]))
+                    return 200, receipt, False
+                record = self._require_run(run_id)
             receipt = build_control_receipt(op_id, record, command=command, state=state, reason=reason)
             if idempotency_key:
                 self.store.save_idempotency(scope, idempotency_key, req_hash, 200, receipt)
@@ -968,61 +870,50 @@ class RunManager:
         self, run_id: str, *, idempotency_key: str | None = None
     ) -> tuple[int, dict[str, Any], bool]:
         scope, req_hash = f"POST:/v1/runs/{run_id}/cancel", request_body_hash({})
-        live: Optional[LiveRun] = None
+        with self.store.idempotency_slot(scope, idempotency_key, req_hash) as (state, cached):
+            if state == "conflict":
+                raise SwarmsHttpError(409, code="idempotency_conflict", title="Idempotency key conflict")
+            if cached is not None:
+                return cached[0], cached[1], True
+            status, snapshot = self._accept_cancel(run_id, idempotency_key=idempotency_key)
+            if idempotency_key:
+                # The request still owns the key. Retain the response actually sent if dispatch drained in time.
+                self.store.save_idempotency(scope, idempotency_key, req_hash, status, snapshot)
+            return status, snapshot, False
+
+    def _accept_cancel(self, run_id: str, *, idempotency_key: str | None) -> tuple[int, dict[str, Any]]:
+        live: LiveRun | None = None
         with self._lock:
-            replayed = self._check_idempotency(scope, idempotency_key, req_hash)
-            if replayed is not None:
-                return replayed[0], replayed[1], True
             record = self._require_run(run_id)
             if not record["execution_closed"]:
-                cand = self._live.get(run_id)
-                owner_alive = (
-                    cand is not None
-                    and cand.thread is not None
-                    and cand.thread.is_alive()
-                    and self.store.execution_owner(run_id) == self._owner_id
+                candidate = self._live.get(run_id)
+                owns_run = self.store.execution_owner(run_id) == self._owner_id
+                owns_execution = (
+                    candidate is not None
+                    and candidate.thread is not None
+                    and candidate.thread.is_alive()
+                    and owns_run
                 )
-                if owner_alive:
-                    live = cand
+                if owns_execution:
+                    live = candidate
                     assert live is not None
-                    if not live.stop_event.is_set():
-                        op_id = new_wire_id("ctl")
-                        updated = self.store.update_run(
-                            run_id, only_open=True,
-                            control={"operation_id": op_id, "command": "cancel", "state": "accepted"},
-                        )
-                        if updated is not None:
-                            live.stop_event.set()
-                            live.pause_event.clear()
-                            self._emit_event(
-                                run_id, kind="run.cancel_requested", original_kind="cancel_requested",
-                                payload={"operation_id": op_id},
-                            )
+                    event = self.store.accept_cancel(run_id, idempotency_key=idempotency_key)
+                    live.stop_event.set()
+                    live.pause_event.clear()
+                elif owns_run and candidate is None and record["state"] == "queued" and record["started_at"] is None:
+                    event = self.store.accept_cancel(run_id, idempotency_key=idempotency_key, before_dispatch=True)
                 else:
                     self._mark_owner_unavailable(run_id, "Cannot verify that the worker stopped")
-                    record = self._require_run(run_id)
-                    control = record.get("control") or {}
-                    if not record["execution_closed"] and control.get("command") != "cancel":
-                        op_id = new_wire_id("ctl")
-                        pending = self.store.update_run(
-                            run_id, only_open=True,
-                            control={"operation_id": op_id, "command": "cancel", "state": "accepted"},
-                        )
-                        if pending is not None:
-                            self._emit_event(
-                                run_id, kind="run.cancel_requested", original_kind="cancel_requested",
-                                payload={"operation_id": op_id, "reason": "run_owner_unavailable"},
-                            )
-                        record = self._require_run(run_id)
-        if live is not None:
-            if live.thread is not None and live.thread.is_alive():
-                live.thread.join(timeout=2.5)
-            record = self._require_run(run_id)
-        snapshot = build_run_snapshot(record)
-        status = 200 if record["execution_closed"] else 202
-        if idempotency_key:
-            self.store.save_idempotency(scope, idempotency_key, req_hash, status, snapshot)
-        return status, snapshot, False
+                    event = self.store.accept_cancel(
+                        run_id, reason="run_owner_unavailable", idempotency_key=idempotency_key,
+                    )
+                if event is not None:
+                    self._notify(run_id)
+                    self.evaluate_temper_boxes(run_id, trigger_event_id=str(event["event_id"]))
+        if live is not None and live.thread is not None and live.thread.is_alive():
+            live.thread.join(timeout=2.5)
+        record = self._require_run(run_id)
+        return (200 if record["execution_closed"] else 202), build_run_snapshot(record)
 
     def update_labels(
         self, run_id: str, labels: Mapping[str, str], *, expected_revision: int
@@ -1147,37 +1038,29 @@ class RunManager:
                     detail=f"Expected limits revision {expected_rev}, current is {current_rev}",
                     extra={"current_revision": current_rev},
                 )
-            new_rev = current_rev + 1
-            history = list(record.get("limits_history") or [])
-            history.append(
-                {"revision": new_rev, "at_ms": utc_now_ms(), "reason": body.get("reason"), "changes": dict(changes)}
-            )
-            updates["limits_revision"] = new_rev
-            updates["limits_history"] = history
             live = None
             if body.get("resume") is True:
-                current, live = self._execution_for_control(run_id)
+                _, live = self._execution_for_control(run_id)
                 if live is not None:
                     self._require_not_stopping(live)
-                    if current["state"] == "paused":
-                        updates["state"] = "running"
-                        updates["pause"] = None
-            updated = self.store.update_run(run_id, only_open="state" in updates, **updates)
-            if updated is None:
-                updated = self._require_run(run_id)
-            elif live is not None and "state" in updates:
-                live.pause_event.clear()
-            assert updated is not None
-            op_id = new_wire_id("ctl")
-            self._emit_event(
-                run_id,
-                kind="limits.revised",
-                original_kind="limits.revised",
-                payload={"revision": new_rev, "at_ms": utc_now_ms(), "pause": updated.get("pause")},
-            )
-            payload = build_run_limits(updated, operation_id=op_id)
-            if idempotency_key:
-                self.store.save_idempotency(scope, idempotency_key, req_hash, 200, payload)
+            with live.dispatch_lock if live is not None else nullcontext():
+                committed, current_rev = self.store.commit_limits_revision(
+                    run_id, expected_revision=expected_rev, updates=updates, requested_changes=changes,
+                    reason=body.get("reason"), resume=live is not None, idempotency_key=idempotency_key,
+                    request_hash=req_hash,
+                )
+                if committed is None:
+                    raise SwarmsHttpError(
+                        409, code="limits_revision_conflict", title="Limits revision conflict",
+                        detail=f"Expected limits revision {expected_rev}, current is {current_rev}",
+                        extra={"current_revision": current_rev},
+                    )
+                payload, event, resumed = committed
+                if resumed:
+                    assert live is not None
+                    live.pause_event.clear()
+            self._notify(run_id)
+            self.evaluate_temper_boxes(run_id, trigger_event_id=str(event["event_id"]))
         return 200, payload, False
 
     def send_message(
@@ -1199,6 +1082,7 @@ class RunManager:
                     detail="Idempotency-Key was already used with a different request payload",
                 )
             if idem_status == "replay" and cached is not None:
+                self._deliver_research_messages(run_id)
                 return cached[0], cached[1], True
 
             if kind not in {"guidance", "directive", "question"}:
@@ -1213,7 +1097,6 @@ class RunManager:
                     detail="Message text must be 1..8192 UTF-8 bytes without NUL",
                 )
 
-            msg_id, reply_id = new_wire_id("msg"), new_wire_id("msg")
             with self._lock:
                 record = self._require_run(run_id)
                 if kind in {"guidance", "directive"}:
@@ -1222,62 +1105,54 @@ class RunManager:
                         self._require_not_stopping(live)
                 else:
                     live = self._live.get(run_id)
-                research_dir = self.config.state_dir.resolve() / "runs" / run_id
-                research_enabled = kind in {"guidance", "directive"} and (
-                    (research_dir / BOARD_NAME).is_file()
-                    or str(record.get("algorithm") or "") in {"autoresearch", "autoresearch-swarms", "ar-single", "ar-swarm"}
+                research_enabled = kind in {"guidance", "directive"} and self._has_research_inbox(
+                    run_id, record["algorithm"],
                 )
                 if recipient != "run" and not research_enabled:
                     raise SwarmsHttpError(422, code="targeted_message_unavailable", title="Targeted messaging unavailable",
                                           detail="Targeted delivery requires an AR research runtime.")
-                msg_row = self.store.append_message(
-                    run_id=run_id,
-                    message_id=msg_id,
-                    thread_id=str(record["thread_id"]),
-                    author="customer",
-                    kind=kind,
-                    body={"kind": "available", "text": text, **({"recipient": recipient} if research_enabled else {})},
-                    state={"kind": "accepted"},
+                payload = self.store.admit_customer_message(
+                    run_id, thread_id=str(record["thread_id"]), kind=kind, text=text,
+                    research_recipient=recipient if research_enabled else None,
+                    idempotency_key=idempotency_key, request_hash=req_hash,
                 )
-                if research_enabled:
-                    research_dir.mkdir(parents=True, exist_ok=True)
-                    ResearchBoard(research_dir).publish(msg_id, text, recipient=recipient)
-                elif live is not None:
+                if not research_enabled and live is not None:
                     live.steering_messages.append(text)
-            self._emit_event(
-                run_id,
-                kind="run.message.accepted",
-                original_kind="run.message.accepted",
-                payload={
-                    "message_id": msg_id, "state": {"kind": "accepted"}, "author": "customer",
-                    **({"recipient": recipient} if research_enabled else {}),
-                },
-            )
-            self.store.append_message(
-                run_id=run_id,
-                message_id=reply_id,
-                thread_id=str(record["thread_id"]),
-                author="manager",
-                kind="reply",
-                body={"kind": "available", "text": f"Acknowledged {kind} for local run {run_id}."},
-                state={"kind": "posted"},
-                reply_to_message_id=msg_id,
-            )
-            self._emit_event(
-                run_id,
-                kind="run.message.posted",
-                original_kind="run.message.posted",
-                payload={
-                    "message_id": reply_id,
-                    "state": {"kind": "posted"},
-                    "author": "manager",
-                    "reply_to_message_id": msg_id,
-                },
-            )
-            payload = build_run_message(msg_row)
-            if idempotency_key:
-                self.store.save_idempotency_once(scope, idempotency_key, req_hash, 201, payload)
+            self._notify(run_id)
+            if research_enabled:
+                self._deliver_research_messages(run_id)
             return 201, payload, False
+
+    def _deliver_research_messages(self, run_id: str | None = None) -> set[str]:
+        """Retry committed guidance by message identity, outside the gateway write transaction."""
+        failed_runs: set[str] = set()
+        with self._lock:
+            if self._shutting_down:
+                return failed_runs
+            for message in self.store.pending_research_messages(run_id):
+                target_run = message.run_id
+                if target_run in failed_runs:
+                    continue
+                record = self.store.get_run(target_run)
+                assert record is not None
+                board = ResearchBoard(self.store.state_dir / "runs" / target_run)
+                try:
+                    inbox = message.inbox_message()
+                    delivered = False
+                    allow_new = not record["execution_closed"]
+                    if allow_new or board.path.is_file():
+                        if allow_new:
+                            board.path.parent.mkdir(parents=True, exist_ok=True)
+                        delivered = board.publish(
+                            inbox.board_id, inbox.text, recipient=inbox.recipient,
+                            sender=inbox.sender, allow_new=allow_new,
+                        )
+                    if self.store.finish_research_message(target_run, message.message_id, delivered=delivered):
+                        self._notify(target_run)
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    failed_runs.add(target_run)
+                    _LOGGER.warning("Research delivery pending for %s: %s", target_run, error)
+        return failed_runs
 
     async def wait_for_run(self, run_id: str, *, timeout_seconds: int = 30) -> dict[str, Any]:
         """Wait up to `timeout_seconds` for terminal or paused run state."""
@@ -1307,7 +1182,8 @@ class RunManager:
     ) -> AsyncGenerator[str, None]:
         """Yield strict SSE `event` and `milestone` frames for `run_id`."""
         self._require_run(run_id)
-        last_seq = parse_last_event_seq(last_event_id)
+        resume = EventStreamCursor.parse(last_event_id)
+        last_seq = resume.sequence
         token = self._subscribe(run_id)
         try:
             while True:
@@ -1345,6 +1221,8 @@ class RunManager:
                         milestone_names.append("cleanup_complete")
                     last_idx = len(milestone_names) - 1
                     for sub, m_name in enumerate(milestone_names, start=1):
+                        if last_seq == resume.sequence and sub <= resume.milestone:
+                            continue
                         m_payload = build_run_milestone(
                             current, milestone=m_name, final=(sub - 1 == last_idx)
                         )

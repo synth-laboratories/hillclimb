@@ -97,16 +97,49 @@ class ReplayEvalOutcome:
     verification_seconds: float = 0.0
     llm_cost_usd: float | None = 0.0
     compute_cost_usd: float | None = 0.0
-    input_tokens: int = 100
-    output_tokens: int = 50
+    input_tokens: int | None = 100
+    output_tokens: int | None = 50
     is_late: bool = False
     generation: int = 1
     diagnostics: tuple[str, ...] = ()
+    # Recorded usage and metadata (proposal/evaluation split) so a replayed
+    # attempt is priced exactly like the original (SYN-6787).
+    cached_tokens: int | None = None
+    llm_cost_micros: int | None = None
+    metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    @classmethod
+    def from_eval_result(
+        cls, result: TargetEvalResult, *, is_late: bool = False, generation: int = 1
+    ) -> ReplayEvalOutcome:
+        """Freeze a recorded result, keeping its usage split for replay pricing."""
+        meta = dict(result.metadata)
+        verification = meta.pop("verification_seconds", 0.0)
+        for key in ("is_late", "generation"):
+            meta.pop(key, None)
+        verification_seconds = float(verification) if isinstance(verification, (int, float)) else 0.0
+        return cls(
+            status=result.status.value,
+            score=result.score,
+            eval_wall_seconds=result.wall_seconds - verification_seconds,
+            verification_seconds=verification_seconds,
+            llm_cost_usd=result.llm_cost_usd,
+            compute_cost_usd=result.compute_cost_usd,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            is_late=is_late,
+            generation=generation,
+            diagnostics=result.diagnostics,
+            cached_tokens=result.cached_tokens,
+            llm_cost_micros=result.llm_cost_micros,
+            metadata=MappingProxyType(meta),
+        )
 
     def to_eval_result(self, candidate: Mapping[str, str]) -> TargetEvalResult:
         status_enum = TargetEvalStatus(self.status)
         cand_map = {str(k): str(v) for k, v in candidate.items()}
         meta: dict[str, Any] = {
+            **self.metadata,
             "verification_seconds": self.verification_seconds,
             "is_late": self.is_late,
             "generation": self.generation,
@@ -119,7 +152,9 @@ class ReplayEvalOutcome:
             wall_seconds=self.eval_wall_seconds + self.verification_seconds,
             candidate_map=MappingProxyType(cand_map),
             input_tokens=self.input_tokens,
+            cached_tokens=self.cached_tokens,
             output_tokens=self.output_tokens,
+            llm_cost_micros=self.llm_cost_micros,
             llm_cost_usd=self.llm_cost_usd,
             compute_cost_usd=self.compute_cost_usd,
             artifact_code=next(iter(cand_map.values()), None),

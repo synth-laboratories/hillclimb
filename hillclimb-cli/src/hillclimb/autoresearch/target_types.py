@@ -8,14 +8,17 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 
+from ..diagnostics_log import redact_secrets_counted
 from ..program import Program
 from .topologies.base import AgentSlot
 
 __all__ = [
+    "CallbackCandidateRejected",
     "AutoresearchTarget",
     "TargetEvalResult",
     "TargetEvalStatus",
     "TargetProgramSpec",
+    "public_callback_rejection_reason",
 ]
 
 
@@ -43,6 +46,24 @@ class TargetProgramSpec:
     program: Optional[Program] = None
 
 
+class CallbackCandidateRejected(ValueError):
+    """Decline a candidate with an optional operator-facing reason."""
+
+
+_CALLBACK_REJECTION_REASON_MAX_CHARS = 400
+
+
+def public_callback_rejection_reason(value: object) -> str | None:
+    """Normalize intentionally public rejection text for durable evidence."""
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(char if char.isprintable() else " " for char in value)
+    cleaned, _ = redact_secrets_counted(" ".join(cleaned.split()))
+    if len(cleaned) > _CALLBACK_REJECTION_REASON_MAX_CHARS:
+        cleaned = cleaned[: _CALLBACK_REJECTION_REASON_MAX_CHARS - 1] + "…"
+    return cleaned or None
+
+
 @dataclass(frozen=True, slots=True)
 class TargetEvalResult:
     """Typed measurement returned by an `AutoresearchTarget` for one agent slot."""
@@ -64,6 +85,7 @@ class TargetEvalResult:
     artifact_sha256: str = ""
     diagnostics: tuple[str, ...] = ()
     metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    rejection_reason: str | None = None
 
     @property
     def timed_out(self) -> bool:

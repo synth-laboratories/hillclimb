@@ -9,10 +9,12 @@ meets or exceeds the effective cap.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import threading
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -20,6 +22,8 @@ from typing import Any
 __all__ = [
     "WATCHDOG_INTERVAL_SECONDS",
     "LimitWatchdog",
+    "LimitStopEvidenceError",
+    "LimitStopReceipt",
     "enforce_run_limits",
     "limit_breach",
     "stop_run_for_limit",
@@ -34,6 +38,50 @@ _LIMIT_DIMENSIONS: dict[str, str] = {
     "cost_usd_max": "spend_micros",
     "tokens_max": "maximum_tokens",
 }
+
+
+class LimitStopEvidenceError(ValueError):
+    """A retained limit stop cannot authorize recovery."""
+
+
+@dataclass(frozen=True, slots=True)
+class LimitStopReceipt:
+    reason: str
+    observed_at_ms: int
+    wall_cutoff: dict[str, int] | None
+
+    @classmethod
+    def from_json(cls, raw: str | None) -> LimitStopReceipt:
+        try:
+            payload = json.loads(raw) if raw is not None else None
+        except (ValueError, RecursionError) as error:
+            raise LimitStopEvidenceError("Unreadable limit stop receipt") from error
+        return cls.from_payload(payload)
+
+    @classmethod
+    def from_payload(cls, payload: object) -> LimitStopReceipt:
+        if not isinstance(payload, Mapping):
+            raise LimitStopEvidenceError("Limit stop receipt must be an object")
+        reason, observed = payload.get("stop_reason"), payload.get("at_ms")
+        if not isinstance(reason, str) or reason not in _LIMIT_DIMENSIONS:
+            raise LimitStopEvidenceError("Limit stop receipt has an unknown reason")
+        if type(observed) is not int or not 0 <= observed <= (1 << 63) - 1:
+            raise LimitStopEvidenceError("Limit stop receipt has an invalid observation time")
+        if "dimension" in payload and payload["dimension"] != _LIMIT_DIMENSIONS[reason]:
+            raise LimitStopEvidenceError("Limit stop receipt disagrees with its dimension")
+        cutoff = payload.get("wall_cutoff")
+        if cutoff is None:
+            return cls(reason, observed, None)
+        if reason != "wall_time_seconds_max" or not isinstance(cutoff, Mapping):
+            raise LimitStopEvidenceError("Invalid wall cutoff in limit stop receipt")
+        fields = ("deadline_ms", "elapsed_ms", "cap_seconds")
+        if any(type(cutoff.get(field)) is not int or not 0 <= cutoff[field] <= (1 << 63) - 1 for field in fields):
+            raise LimitStopEvidenceError("Wall cutoff requires deadline, elapsed time, and cap")
+        capped_ms = cutoff["cap_seconds"] * 1000
+        effective_at_ms = cutoff["deadline_ms"] - capped_ms + cutoff["elapsed_ms"]
+        if capped_ms == 0 or not cutoff["deadline_ms"] <= effective_at_ms <= observed:
+            raise LimitStopEvidenceError("Wall cutoff disagrees with the observed limit stop")
+        return cls(reason, observed, {field: cutoff[field] for field in fields})
 
 
 def _started_ms(record: Mapping[str, Any]) -> int | None:
@@ -171,44 +219,40 @@ def limit_breach(record: Mapping[str, Any], *, now_ms: int, enforce_wall: bool =
 
 def stop_run_for_limit(
     live: Any, record: Mapping[str, Any], reason: str, *,
-    update_run: Callable[..., Any], emit_event: Callable[..., Any], now_ms: int,
-) -> None:
-    """Publish one stop transition while the run manager's lock is held."""
-    run_id = live.run_id
-    live.limit_stop_reason = reason
-    try:
-        if record.get("state") == "paused":
-            update_run(run_id, only_open=True, state="running", pause=None)
-        payload: dict[str, Any] = {"stop_reason": reason, "at_ms": now_ms}
-        if (dimension := _LIMIT_DIMENSIONS.get(reason)) is not None:
-            payload["dimension"] = dimension
-        if reason == "wall_time_seconds_max" and (cutoff := wall_cutoff(record, now_ms)) is not None:
-            payload["wall_cutoff"] = cutoff
-        elif reason == "cost_usd_max":
-            if (cap_micros := _budget_cap_micros(record)) is not None:
-                payload["cap_micros"] = cap_micros
-            if (used_micros := _parse_usd_micros(record.get("spent_usd"), allow_zero=True)) is not None:
-                payload["used_micros"] = used_micros
-        elif reason == "tokens_max":
-            if (cap_tokens := _positive_int(record.get("maximum_tokens"))) is not None:
-                payload["cap_tokens"] = cap_tokens
-            if (used_tokens := _measured_tokens(record)) is not None:
-                payload["used_tokens"] = used_tokens
-        emit_event(
-            run_id, kind="run.limit_reached", original_kind="limit_reached",
-            payload=payload,
-        )
-    finally:
+    commit_stop: Callable[[str, Mapping[str, Any]], Mapping[str, Any] | None], now_ms: int,
+) -> Mapping[str, Any] | None:
+    """Fence dispatch while committing the stop receipt, then signal the worker."""
+    payload: dict[str, Any] = {"stop_reason": reason, "at_ms": now_ms, "dimension": _LIMIT_DIMENSIONS[reason]}
+    if reason == "wall_time_seconds_max" and (cutoff := wall_cutoff(record, now_ms)) is not None:
+        payload["wall_cutoff"] = cutoff
+    elif reason == "cost_usd_max":
+        if (cap_micros := _budget_cap_micros(record)) is not None:
+            payload["cap_micros"] = cap_micros
+        if (used_micros := _parse_usd_micros(record.get("spent_usd"), allow_zero=True)) is not None:
+            payload["used_micros"] = used_micros
+    elif reason == "tokens_max":
+        if (cap_tokens := _positive_int(record.get("maximum_tokens"))) is not None:
+            payload["cap_tokens"] = cap_tokens
+        if (used_tokens := _measured_tokens(record)) is not None:
+            payload["used_tokens"] = used_tokens
+    with live.dispatch_lock:
+        if live.stop_event.is_set():
+            return None
+        event = commit_stop(live.run_id, payload)
+        if event is None:
+            return None
+        live.limit_stop_reason = event["payload"]["stop_reason"]
         live.pause_event.clear()
         live.stop_event.set()
+        return event
 
 
 def enforce_run_limits(
     *,
     live_runs: Mapping[str, Any],
     get_run: Callable[[str], Mapping[str, Any] | None],
-    update_run: Callable[..., Any],
-    emit_event: Callable[..., Any],
+    commit_stop: Callable[[str, Mapping[str, Any]], Mapping[str, Any] | None],
+    observe_stop: Callable[[Mapping[str, Any]], None],
     now_ms: int,
 ) -> list[str]:
     """Stop every live run whose limit tripped; returns the run ids it stopped."""
@@ -228,8 +272,10 @@ def enforce_run_limits(
         )
         if reason is None:
             continue
-        stop_run_for_limit(live, record, reason, update_run=update_run, emit_event=emit_event, now_ms=now_ms)
-        stopped.append(run_id)
+        event = stop_run_for_limit(live, record, reason, commit_stop=commit_stop, now_ms=now_ms)
+        if event is not None:
+            observe_stop(event)
+            stopped.append(run_id)
     return stopped
 
 

@@ -10,8 +10,6 @@ from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
-import zstandard
-
 _MAX_TRACE_BYTES = 512 * 1024
 _MAX_PREVIEW_CHARS = 2048
 _SEARCH_SPLITS = frozenset({"train_reflect", "val_pareto"})
@@ -20,12 +18,17 @@ _SEARCH_SPLITS = frozenset({"train_reflect", "val_pareto"})
 def _read_cas_bytes(directory: Path, digest: str, *, limit: int = _MAX_TRACE_BYTES) -> bytes:
     if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
         raise ValueError(f"invalid CAS digest: {digest!r}")
+    import zstandard
+
     blob = directory / "cas" / "sha256" / digest[:2] / f"{digest}.zst"
-    with (
-        blob.open("rb") as raw,
-        zstandard.ZstdDecompressor().stream_reader(raw) as reader,
-    ):
-        data = reader.read(limit + 1)
+    try:
+        with (
+            blob.open("rb") as raw,
+            zstandard.ZstdDecompressor().stream_reader(raw) as reader,
+        ):
+            data = reader.read(limit + 1)
+    except zstandard.ZstdError as error:
+        raise ValueError(f"failed to decompress CAS artifact {digest}: {error}") from error
     if len(data) > limit:
         raise ValueError("CAS artifact exceeds read limit")
     if hashlib.sha256(data).hexdigest() != digest:
@@ -138,7 +141,7 @@ def _inspect_ledger_failures(
             if isinstance(digest, str):
                 try:
                     entry["trace"] = _preview_json_or_text(_read_cas_bytes(directory, digest))
-                except (OSError, ValueError, zstandard.ZstdError) as error:
+                except (OSError, ValueError) as error:
                     entry["trace_error"] = str(error)
             results.append(entry)
         return results

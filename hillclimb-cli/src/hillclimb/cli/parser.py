@@ -20,7 +20,12 @@ from ..run_id_errors import (
     last_rejected_cli_shape,
     parse_cli_run_id,
 )
+from ..run_results import ATTEMPTS_AFTER_ERROR, is_attempt_cursor
 from ..skill_template import TEMPLATE_NAMES
+
+
+def _parse_public_run_id(value: str):
+    return value if value.startswith("run_") else parse_cli_run_id(value)
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -60,6 +65,16 @@ class _ArgumentParser(argparse.ArgumentParser):
                 receipt["error"]["required_arguments"] = message.removeprefix(prefix).split(", ")
             self.exit(2, json.dumps(receipt) + "\n")
         super().error(message)
+
+
+def _parse_attempt_cursor(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(ATTEMPTS_AFTER_ERROR) from error
+    if not is_attempt_cursor(parsed):
+        raise argparse.ArgumentTypeError(ATTEMPTS_AFTER_ERROR)
+    return parsed
 
 
 def _output_parent() -> argparse.ArgumentParser:
@@ -212,6 +227,9 @@ def _parser() -> argparse.ArgumentParser:
     dashboard.add_argument(
         "--port", type=int, default=0, help="Port for --web (default: any free port)",
     )
+    dashboard.add_argument(
+        "--immutable-backup", action="store_true", help="With --web, read frozen native ledgers",
+    )
 
     inference.add_arguments(commands.add_parser("inference", help="Local inference providers"))
     bench.add_arguments(commands.add_parser("bench", parents=[output], help="List, run, and inspect benchmark presets"), output)
@@ -314,8 +332,13 @@ def _parser() -> argparse.ArgumentParser:
     mcp_parser = commands.add_parser(
         "mcp", parents=[output], help="Run the dual-profile stdio JSON-RPC 2.0 MCP server (operator or --agent-slot)"
     )
+    mcp_parser.add_argument("--call", dest="mcp_call", metavar="TOOL", help="Call one gateway MCP tool")
+    mcp_parser.add_argument(
+        "--arguments", dest="mcp_arguments", metavar="FILE",
+        help="JSON arguments for --call (use - for stdin)",
+    )
     mcp_parser.add_argument("--operator-tools", action="store_true", help="Expose AR operator views")
-    mcp_parser.add_argument("--operator-write", action="store_true", help="Allow AR operator writes in local stdio MCP")
+    mcp_parser.add_argument("--operator-write", action="store_true", help="Allow operator writes, including gateway run_launch")
     mcp_parser.add_argument("--glyph-stream", type=Path, help="Read a Glyph recording")
     mcp_parser.add_argument("--run-id", type=parse_cli_run_id, help="Attach default run UUID")
     mcp_parser.add_argument("--directory", type=Path, help="Run directory for --run-id")
@@ -414,8 +437,8 @@ def _parser() -> argparse.ArgumentParser:
     serve_parser.add_argument(
         "--state-dir",
         type=Path,
-        default=Path.home() / ".hillclimb" / "swarms-server",
-        help="Durable SQLite + CAS state directory",
+        default=None,
+        help="Durable SQLite + CAS state directory (default: $HILLCLIMB_HOME/swarms-server)",
     )
     serve_parser.add_argument(
         "--auth-token-env",
@@ -476,6 +499,10 @@ def _parser() -> argparse.ArgumentParser:
         run.add_argument("--directory", type=Path)
         run.add_argument("--detach", action="store_true")
         run.add_argument("--tick-millis", type=int)
+        if name == "run":
+            run.add_argument("--gateway-url", help="Submit a RunRequest v2 to a Swarms gateway")
+            run.add_argument("--auth-token-env", help="Environment variable holding the gateway bearer token")
+            run.add_argument("--idempotency-key", help="Stable key to retry an uncertain gateway launch")
 
     # Canonical v2 `fork`, `limits`, `messages`, `reply`, and `operator` commands
     fork_parser = commands.add_parser("fork", parents=[output], help="Fork a checkpoint slice at barrier or --at-seq")
@@ -551,9 +578,14 @@ def _parser() -> argparse.ArgumentParser:
     daemon.set_defaults(handler=lifecycle)
 
     results = commands.add_parser("results", parents=[output], help="Read committed metrics from a local run ledger")
-    results.add_argument("run_id", type=parse_cli_run_id, help="Run UUID printed by `hillclimb run --detach --json`")
+    results.add_argument("run_id", type=_parse_public_run_id,
+                         help="Native run UUID or public run ID returned by the gateway")
+    results.add_argument("--gateway-url", help="Read the result from a Swarms gateway")
+    results.add_argument("--auth-token-env", help="Environment variable holding the gateway bearer token")
     results.add_argument("--directory", type=Path)
     results.add_argument("--immutable-backup", action="store_true", help="Read a frozen SQLite backup with no journal sidecars")
+    results.add_argument("--attempts-after", type=_parse_attempt_cursor, metavar="SLOT",
+                         help="Read the next page of Temper attempts after this slot index (attempts_next_after)")
     results.set_defaults(handler=read_results)
 
     wait = commands.add_parser("wait", parents=[output], help="Wait for a terminal run receipt")
@@ -594,7 +626,8 @@ def _parser() -> argparse.ArgumentParser:
     ):
         operation = commands.add_parser(name, parents=[output])
         operation.add_argument(
-            "run_id", type=parse_cli_run_id, nargs="?" if name in url_enabled else None,
+            "run_id", type=_parse_public_run_id if name == "status" else parse_cli_run_id,
+            nargs="?" if name in url_enabled else None,
             help="Run UUID printed by `hillclimb run --detach --json`",
         )
         if name == "attach":
@@ -626,6 +659,7 @@ def _parser() -> argparse.ArgumentParser:
             operation.add_argument("--url", type=str)
             operation.add_argument("--auth-token-env", type=str)
         if name == "status":
+            operation.add_argument("--gateway-url", help="Read a run snapshot from a Swarms gateway")
             operation.add_argument("--offline", action="store_true")
             operation.add_argument("--immutable-backup", action="store_true", help="Read offline from a frozen SQLite backup")
         if name in controls:

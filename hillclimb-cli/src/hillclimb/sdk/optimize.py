@@ -14,52 +14,24 @@ import time
 from typing import Any, Optional
 
 from ..client import Event, HillclimbError, Run
+from ..typed_errors import live_execution_required
 from ..config_toml.compile import derive_spend_ceilings
 from ..config_toml import (
-    OptimizerConfig,
-    WriteMaskConfig,
-    WriteMaskViolation,
-    build_role_profile,
-    build_search_options,
-    load_optimizer_toml,
-    resolve_proposer_endpoint,
+    OptimizerConfig, WriteMaskConfig, WriteMaskViolation,
+    build_role_profile, build_search_options, load_optimizer_toml, resolve_proposer_endpoint,
 )
 from ..launcher import ALGORITHM_CHOICES, OptimizerType, default_daemon, optimizer_type_for, require_shipped_algorithm
-from ..removed_knobs import (
-    ROUND_KEYS,
-    effective_wall_seconds,
-    public_stop_reason,
-    reject_plateau_rounds,
-    rounds_removed,
-)
+from ..proposer_guidance import normalize_proposer_guidance, resolve_proposer_guidance_conflict
+from ..removed_knobs import ROUND_KEYS, effective_wall_seconds, public_stop_reason, reject_plateau_rounds, rounds_removed
 from ..request import (
-    CallbackTarget,
-    ExecutionMode,
-    Limits,
-    Money,
-    Posture,
-    Preferences,
-    ResolvedRunPlan,
-    RunRequest,
-    from_legacy_optimizer_config,
-    load_run_request,
-    plan_run,
+    Affordances, CallbackTarget, ExecutionMode, Limits, Money, Posture, Preferences,
+    ResolvedRunPlan, RunRequest, from_legacy_optimizer_config, load_run_request, plan_run,
 )
-from ._common import (
-    _TERMINAL_STATUSES,
-    _new_run_id,
-    _policy_digest,
-    _serve_fastapi,
-    _terminate_daemon_pid,
-)
+from ._common import _TERMINAL_STATUSES, _new_run_id, _policy_digest, _serve_fastapi, _terminate_daemon_pid
 from ._target_runner import _run_direct_target
 from .campaign import Campaign, OptimizationResult
-from .inprocess import (
-    _build_optimizer_config,
-    _evaluate_heldout,
-    _run_inprocess_loopback,
-    _select_from_target_metrics,
-)
+from .heldout import copy_heldout_error, format_heldout_unavailable_log
+from .inprocess import _build_optimizer_config, _evaluate_heldout, _run_inprocess_loopback, _select_from_target_metrics
 from .loopback import _CLOSEOUT_SENTINEL_ID, _LoopbackCallbackTarget, _LoopbackProposerServer
 from .proposer_preflight import proposer_required, require_codex_sign_in
 from .receipt import RunReceipt
@@ -81,7 +53,20 @@ def _attach_plan_and_receipt(
     res: OptimizationResult,
     plan: ResolvedRunPlan,
 ) -> OptimizationResult:
+    from ..settled_run import persist_sdk_run_evidence
+
+    pg_spec = normalize_proposer_guidance(getattr(plan, "proposer_guidance", None))
+    if pg_spec is not None and res.proposer_guidance is None:
+        res = replace(
+            res,
+            proposer_guidance=pg_spec.to_dict(),
+            proposer_guidance_sha256=plan.proposer_guidance_sha256 or pg_spec.sha256(),
+        )
     receipt = RunReceipt.from_optimization_result(res, plan=plan)
+    try:
+        persist_sdk_run_evidence(res, plan, receipt)
+    except OSError as error:
+        _LOGGER.warning("campaign %s: failed to persist SDK run evidence: %s", res.run_id, error)
     return replace(res, plan=plan, receipt=receipt)
 
 
@@ -119,6 +104,10 @@ def _result_from_plan_receipt(
         plan=plan,
         receipt=receipt,
         target_identity=dict(receipt.target_identity) if receipt.target_identity is not None else None,
+        heldout_status=receipt.heldout_status,
+        heldout_error=copy_heldout_error(receipt.heldout_error),
+        proposer_guidance=dict(receipt.proposer_guidance) if receipt.proposer_guidance is not None else None,
+        proposer_guidance_sha256=receipt.proposer_guidance_sha256,
     )
 
 
@@ -134,14 +123,26 @@ def _run_declarative_request(
     daemon: Optional[str],
     directory: Optional[Path | str],
     on_event: Optional[Callable[[Mapping[str, object]], None]],
+    proposer_guidance: Optional[Any] = None,
 ) -> RunReceipt:
     if request_or_plan.execution_mode is not ExecutionMode.LIVE:
-        raise HillclimbError("Only live execution is supported for new SDK runs.")
-    plan = (
-        request_or_plan
-        if isinstance(request_or_plan, ResolvedRunPlan)
-        else plan_run(request_or_plan)
-    )
+        raise live_execution_required("Only live execution is supported for new SDK runs.", HillclimbError)
+    if isinstance(request_or_plan, ResolvedRunPlan):
+        if proposer_guidance is not None:
+            resolve_proposer_guidance_conflict(
+                proposer_guidance, request_or_plan.proposer_guidance,
+                top_field="proposer_guidance", nested_field="plan.proposer_guidance",
+            )
+        plan = request_or_plan
+    else:
+        req = request_or_plan
+        if proposer_guidance is not None:
+            merged_pg = resolve_proposer_guidance_conflict(
+                proposer_guidance, req.proposer_guidance,
+                top_field="proposer_guidance", nested_field="request.proposer_guidance",
+            )
+            req = replace(req, proposer_guidance=merged_pg)
+        plan = plan_run(req)
     require_shipped_algorithm(plan.algorithm, experimental=plan.request.experimental)
     run_id = _new_run_id()
     run_dir = (
@@ -197,6 +198,7 @@ def _run_declarative_request(
         max_metric_calls=plan.evaluations_max,
         seed_num=plan.random_seed,
         write_mask=plan.write_mask,
+        proposer_guidance=plan.proposer_guidance,
         on_event=on_event,
     )
     return RunReceipt.from_optimization_result(res, plan=plan)
@@ -224,6 +226,7 @@ def optimize(
     proposer_api_key_env: Optional[str] = None,
     proposer_model: Optional[str] = None,
     proposer_effort: Optional[str] = None,
+    proposer_guidance: Optional[Any] = None,
     rubric_judge: Optional[Callable[[str, str], tuple[str, Mapping[str, object]]]] = None,
     daemon: Optional[str] = None,
     directory: Optional[Path | str] = None,
@@ -255,24 +258,11 @@ def optimize(
         reject_plateau_rounds({key: None}, "optimize()")
         raise TypeError(f"optimize() got an unexpected keyword argument {key!r}")
     if loopback:
-        raise HillclimbError("Only live execution is supported for new SDK runs.")
+        raise live_execution_required("Only live execution is supported for new SDK runs.", HillclimbError)
     eff_val = validation if validation else val
 
     if isinstance(seed, RunRequest) and experimental:
         seed = replace(seed, experimental=True)
-    if isinstance(seed, (RunRequest, ResolvedRunPlan)):
-        return _run_declarative_request(
-            seed,
-            evaluate=evaluate,
-            train=train,
-            validation=eff_val,
-            heldout=heldout,
-            proposer=proposer,
-            rubric_judge=rubric_judge,
-            daemon=daemon,
-            directory=directory,
-            on_event=on_event,
-        )
     if isinstance(seed, Path) or (
         isinstance(seed, str)
         and evaluate is None
@@ -280,20 +270,14 @@ def optimize(
         and seed.strip().lower().endswith((".toml", ".json"))
         and Path(seed).expanduser().is_file()
     ):
-        loaded_req = load_run_request(seed, allow_legacy=True)
+        seed = load_run_request(seed, allow_legacy=True)
         if experimental:
-            loaded_req = replace(loaded_req, experimental=True)
+            seed = replace(seed, experimental=True)
+    if isinstance(seed, (RunRequest, ResolvedRunPlan)):
         return _run_declarative_request(
-            loaded_req,
-            evaluate=evaluate,
-            train=train,
-            validation=eff_val,
-            heldout=heldout,
-            proposer=proposer,
-            rubric_judge=rubric_judge,
-            daemon=daemon,
-            directory=directory,
-            on_event=on_event,
+            seed, evaluate=evaluate, train=train, validation=eff_val, heldout=heldout,
+            proposer=proposer, rubric_judge=rubric_judge, daemon=daemon,
+            directory=directory, on_event=on_event, proposer_guidance=proposer_guidance,
         )
 
     loaded_config: Optional[OptimizerConfig] = None
@@ -368,7 +352,7 @@ def optimize(
     if base_v2_req.execution_mode is not ExecutionMode.LIVE or (
         opt_cfg.autoresearch is not None and opt_cfg.autoresearch.loopback
     ):
-        raise HillclimbError("Only live execution is supported for new SDK runs.")
+        raise live_execution_required("Only live execution is supported for new SDK runs.", HillclimbError)
     if posture is not None:
         base_v2_req = replace(base_v2_req, preferences=Preferences(posture=Posture(posture)))
     new_target: Any = None
@@ -393,6 +377,11 @@ def optimize(
         base_v2_req.limits is None or base_v2_req.limits.cost_usd_max_micros == 0
     ):
         base_v2_req = replace(base_v2_req, limits=Limits(cost_usd_max="1.00"))
+    if proposer_guidance is not None:
+        base_v2_req = replace(
+            base_v2_req,
+            proposer_guidance=normalize_proposer_guidance(proposer_guidance),
+        )
     resolved_plan = plan_run(base_v2_req, org_cost_tranche_usd_max=None)
 
     run_id = _new_run_id()
@@ -451,6 +440,7 @@ def optimize(
             resolved_daemon=resolved_daemon,
             loopback=False,
             on_event=on_event,
+            proposer_guidance=resolved_plan.proposer_guidance,
         )
         return _attach_plan_and_receipt(res, resolved_plan)
 
@@ -531,6 +521,12 @@ def optimize(
             minibatch=effective_minibatch,
             callback_only=True,
         )
+        if resolved_plan.proposer_guidance is not None:
+            pg_spec = normalize_proposer_guidance(
+                resolved_plan.proposer_guidance, allowed_levers=list(prompt_levers) or None
+            )
+            if pg_spec is not None:
+                search_options["proposer_guidance"] = pg_spec.to_dict()
 
         final_test_ids: list[str] = []
         final_evaluation = "external_sealed"
@@ -709,13 +705,15 @@ def optimize(
         callback_target, seed_policy_id, opt_cfg.objectives, objective_aggregator
     )
     best_map = dict(callback_target.prompts_by_id.get(champion_id, seed_map))
-    heldout_score, seed_heldout = _evaluate_heldout(
+    heldout_eval = _evaluate_heldout(
         evaluate=evaluate,
         seed_map=seed_map,
         best_map=best_map,
         seed_was_str=seed_was_str,
         heldout=heldout,
     )
+    if heldout_eval.error is not None:
+        _LOGGER.warning("campaign %s: %s", run_id, format_heldout_unavailable_log(heldout_eval.error))
     best_candidate: dict[str, str] | str = (
         best_map[next(iter(seed_map))] if seed_was_str and len(seed_map) == 1 else dict(best_map)
     )
@@ -764,8 +762,8 @@ def optimize(
         seed_score=val_scores.get(seed_policy_id),
         best_score=val_scores.get(champion_id),
         val_scores=val_scores,
-        heldout_score=heldout_score,
-        seed_heldout_score=seed_heldout,
+        heldout_score=heldout_eval.heldout_score,
+        seed_heldout_score=heldout_eval.seed_heldout_score,
         spent_usd=final_spent_usd,
         total_tokens=total_tokens,
         steps=steps,
@@ -781,5 +779,7 @@ def optimize(
         run_directory=run_dir,
         events=tuple(collected_events),
         candidate_maps=candidate_maps,
+        heldout_status=heldout_eval.status,
+        heldout_error=heldout_eval.error,
     )
     return _attach_plan_and_receipt(res, resolved_plan)

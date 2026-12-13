@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -29,15 +30,20 @@ from .fleet_panel import reload_fleet_renderer
 
 __all__ = [
     "build_stream_panel_operator",
+    "capture_stream_panel",
     "close_stream_resources",
     "drain_stream_temper_inbox",
     "init_stream_state",
+    "open_preferred_stream_panel",
+    "open_rex_stream_panel",
     "open_stream_panel",
     "refresh_stream_panel",
     "reload_temper_panel",
     "stream_panel_ansi",
     "stream_panel_dimensions",
 ]
+
+_STREAM_FRAME_HEADER = re.compile(r"Revision (\d+)\s+·\s+Cursor (\d+)(?:\s+·.*)?")
 
 
 def init_stream_state(ctx: TuiSessionContext) -> None:
@@ -65,7 +71,7 @@ def build_stream_panel_operator(ctx: TuiSessionContext) -> Any:
     return StreamPanelOperator(
         ctx.stream_connection,
         lambda panel_id, surface, rex_client: open_stream_panel(ctx, panel_id, surface, rex_client),
-        lambda panel_id: capture_stream_panel(ctx, panel_id),
+        lambda panel_id, surface: capture_stream_panel(ctx, panel_id, surface),
         lambda run_id, action: watch_run_stream(ctx, run_id, action),
         temper_database=Path(ctx.stream_temper_database) if ctx.stream_temper_database else None,
         temper_inbox=Path(ctx.stream_temper_inbox) if ctx.stream_temper_inbox else None,
@@ -137,7 +143,47 @@ def open_stream_panel(
     return {"panel_id": panel_id, "surface": "embedded", "opened": True}
 
 
-def capture_stream_panel(ctx: TuiSessionContext, panel_id: str) -> dict[str, Any]:
+def open_preferred_stream_panel(ctx: TuiSessionContext, panel_id: str) -> dict[str, Any]:
+    """Open a stream panel in a Rex split when usable, otherwise in the embedded pane."""
+    connection = ctx.stream_connection
+    if connection is None:
+        raise ValueError("Configure HILLCLIMB_PANEL_STREAM_URL for stream panels.")
+    if (
+        ctx.rex_panels is not None
+        and ctx.rex_settings.pane("stream").enabled
+        and connection.token_file is not None
+    ):
+        return open_rex_stream_panel(ctx, panel_id)
+    return open_stream_panel(ctx, panel_id, "embedded", None)
+
+
+def capture_stream_panel(
+    ctx: TuiSessionContext, panel_id: str, surface: str = "embedded",
+) -> dict[str, Any]:
+    if surface == "rex":
+        connection = ctx.stream_connection
+        rex = ctx.rex_panels
+        if connection is None or rex is None:
+            raise RexPanelError(
+                "A configured stream service and an attached Rex session are required to capture a native panel."
+            )
+        frame = rex.capture(view="stream", run_id=panel_id, source=connection.url)
+        lines = frame["text"].splitlines()
+        header = _STREAM_FRAME_HEADER.fullmatch(lines[1] if len(lines) > 1 else "")
+        if header is None:
+            raise RexPanelError(
+                "The Rex frame does not show a complete panel revision and cursor."
+            )
+        return {
+            **frame,
+            "panel_id": panel_id,
+            "surface": "rex",
+            "revision": int(header[1]),
+            "cursor": int(header[2]),
+        }
+    if surface != "embedded":
+        raise ValueError("capture surface must be embedded or rex")
+
     def _capture() -> dict[str, Any]:
         panel = ctx.embedded_stream_panel
         if panel is None or panel.panel_id != panel_id:
@@ -189,23 +235,36 @@ def open_rex_stream_panel(
     settings = ctx.rex_settings.pane("stream")
     if not settings.enabled:
         raise RexPanelError("Native stream panels are disabled in Rex panel settings.")
-    validate_identifier(panel_id, "panel_id")
-    with PanelStreamClient(connection.url, connection.token(), timeout=5.0) as client:
-        client.get_panel(panel_id)
     source = connection.url
     if expected_source is not None and rex_source_digest(source) != expected_source:
         raise RexPanelError("The saved panel stream service has changed.")
+    validate_identifier(panel_id, "panel_id")
+    with PanelStreamClient(source, connection.token(), timeout=5.0) as client:
+        client.get_panel(panel_id)
     package_path = str(Path(__file__).resolve().parents[2])
     command = [
-        sys.executable, "-c",
+        sys.executable,
+        "-c",
         "import sys; sys.path.insert(0, sys.argv.pop(1)); from hillclimb.cli import main; main()",
         package_path,
-        "stream", "view", panel_id, "--url", source, "--token-file", str(connection.token_file),
+        "stream",
+        "view",
+        "--url",
+        source,
+        "--token-file",
+        str(connection.token_file),
+        "--",
+        panel_id,
     ]
     return {
         **ctx.rex_panels.open(
-            view="stream", run_id=panel_id, source=source, cwd=Path.cwd(), command=command,
-            settings=settings, restoring=expected_source is not None,
+            view="stream",
+            run_id=panel_id,
+            source=source,
+            cwd=ctx.workspace,
+            command=command,
+            settings=settings,
+            restoring=expected_source is not None,
         ),
         "panel_id": panel_id,
         "surface": "rex",
@@ -237,7 +296,7 @@ async def refresh_stream_panel(ctx: TuiSessionContext) -> None:
                     ctx.request_repaint()
         try:
             await asyncio.wait_for(ctx.stream_panel_wake.wait(), timeout=1.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             continue
 
 

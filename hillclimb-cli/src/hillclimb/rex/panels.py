@@ -40,6 +40,7 @@ REX_PANEL_VIEWS: tuple[str, ...] = (
     "lenses",
     "dashboard",
 )
+_CAPTURE_BYTES_MAX = 16_384
 
 
 def _validate_pane_target(view: str, run_id: str) -> None:
@@ -360,6 +361,60 @@ class RexPanels:
                 continue
             matches.append((key, pane))
         return matches
+
+    def capture(
+        self,
+        *,
+        view: str,
+        run_id: str,
+        source: str,
+        evidence_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Read the bounded visible frame of a confirmed native viewer."""
+        _validate_pane_target(view, run_id)
+        key = (view, run_id, rex_source_digest(source), evidence_key or "")
+        with self._lock:
+            pane = self._blocks.get(key)
+            if pane is None or key not in self._confirmed:
+                raise RexPanelError("Open this panel in a Rex split before capturing it.")
+            block = pane.block_id
+            try:
+                self._inspect(block)
+            except _BlockMissing as error:
+                del self._blocks[key]
+                self._confirmed.discard(key)
+                raise RexPanelError("The Hillclimb Rex pane is no longer open.") from error
+            if self._json("block", "call", "-b", block, "modes").get("screen") != "alternate":
+                raise RexPanelError(
+                    "The Hillclimb Rex viewer is not displaying a full-screen frame."
+                )
+            capture = self._json(
+                "block",
+                "call",
+                "-b",
+                block,
+                "format",
+                json.dumps(
+                    {
+                        "format": "text",
+                        "trim": True,
+                        "unwrap": True,
+                        "max_bytes": _CAPTURE_BYTES_MAX,
+                    }
+                ),
+            )
+            if self._json("block", "call", "-b", block, "modes").get("screen") != "alternate":
+                raise RexPanelError(
+                    "The Hillclimb Rex viewer stopped while capturing its frame."
+                )
+            content = capture.get("content")
+            if not isinstance(content, str) or len(content.encode()) > _CAPTURE_BYTES_MAX:
+                raise RexPanelError("Rex returned an invalid Hillclimb viewer frame.")
+            return {
+                "block_id": block,
+                "text": content,
+                "truncated": capture.get("id") is not None or capture.get("eof") is False,
+            }
 
     def close(
         self,

@@ -13,9 +13,10 @@ from .request import (
     canonical_autoresearch_algorithm,
     load_optimization_request,
 )
-from .runtime import ProposerFn, run_autoresearch
+from ..typed_errors import live_execution_required
+from .proposers import ProposerFn, bind_proposer
+from .runtime import run_autoresearch
 from .target import AutoresearchTarget, build_target_adapter
-from .topologies import AgentSlot, TopologyState
 
 __all__ = [
     "run_autoresearch_cli",
@@ -137,19 +138,9 @@ def run_sdk_autoresearch(
         heldout=heldout,
     )
 
-    wrapped_proposer: Optional[ProposerFn] = None
-    if proposer is not None:
-        def _adapt_proposer(
-            slot: AgentSlot,
-            base: Mapping[str, str],
-            state: TopologyState,
-            step: int,
-        ) -> Mapping[str, str] | str:
-            try:
-                return proposer(slot, base, state, step)
-            except TypeError:
-                return proposer(dict(base))
-        wrapped_proposer = _adapt_proposer
+    wrapped_proposer: Optional[ProposerFn] = (
+        bind_proposer(proposer) if proposer is not None else None
+    )
 
     out_path = Path(directory).expanduser().resolve() if directory is not None else None
     return run_autoresearch(
@@ -192,7 +183,7 @@ def run_autoresearch_cli(
             raw["swarm"] = swarm_tbl
     req = OptimizationRequest.from_mapping(raw, source_path=config_path)
     if req.loopback:
-        raise ValueError("Only live execution is supported. Disable loopback in the run config.")
+        raise live_execution_required("Only live execution is supported. Disable loopback in the run config.")
     from .. import launcher
     from ..client import LaunchRefusal
 

@@ -357,7 +357,9 @@ class ModalSandbox(PooledContainerSandbox):
             else None
         )
         compute_usd = (
-            exact_usd if exact_usd is not None else self._estimated_compute_usd
+            exact_usd
+            if exact_usd is not None
+            else (None if self._compute_cost_unmeasured else self._estimated_compute_usd)
         )
         bill_src = (
             "exact"

@@ -163,13 +163,18 @@ def _execute_specialty_plan(
             train=train_rows, val=val_rows, heldout=heldout_rows, opt_cfg=opt_cfg,
             proposer=None, objective_aggregator=None, on_event=_on_ev,
         )
+        cancelled = live.stop_event.is_set() and live.limit_stop_reason is None
         return _write_specialty_artifacts(
-            run_dir=run_dir, hillclimb_run_id=hillclimb_run_id, plan=daemon_plan, canon_algo=canon_algo, status=res.status,
+            run_dir=run_dir, hillclimb_run_id=hillclimb_run_id, plan=daemon_plan, canon_algo=canon_algo,
+            status="cancelled" if cancelled else res.status,
             # The in-process driver keys val_scores by its own policy ids, not the daemon digest.
             champion_id=res.champion_policy_id, best_map=res.best_candidate_map,
             seed_policy_id=loopback_policy_id(seed_map), seed_score=res.seed_score,
-            best_score=res.best_score, val_scores=res.val_scores, heldout_score=res.heldout_score, spent_usd=res.spent_usd,
-            total_tokens=res.total_tokens, steps=res.steps, metric_calls=res.metric_calls, stop_reason=res.stop_reason,
+            best_score=res.best_score, val_scores=res.val_scores, heldout_score=res.heldout_score,
+            seed_heldout_score=res.seed_heldout_score, heldout_status=res.heldout_status, heldout_error=res.heldout_error,
+            spent_usd=res.spent_usd,
+            total_tokens=res.total_tokens, steps=res.steps, metric_calls=res.metric_calls,
+            stop_reason="cancelled" if cancelled else (live.limit_stop_reason or res.stop_reason),
             wall_seconds=time.monotonic() - t0, refusals=res.write_mask_refusals,
         )
 

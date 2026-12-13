@@ -414,6 +414,7 @@ def run_request_from_mapping(
                 "preferences",
                 "affordances",
                 "communication",
+                "proposer_guidance",
                 "execution_override",
                 "experimental",
             }
@@ -456,6 +457,7 @@ def run_request_from_mapping(
         execution_override=_parse_execution_override(tbl["execution_override"])
         if tbl.get("execution_override") is not None
         else None,
+        proposer_guidance=tbl.get("proposer_guidance"),
         experimental=bool(_opt_bool(tbl, "experimental", "request")),
         source_path=source_path.resolve() if source_path is not None else None,
     )

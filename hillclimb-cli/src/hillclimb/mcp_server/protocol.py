@@ -86,10 +86,16 @@ class McpServer(_SessionWatcherMixin, _ToolsMixin):
             if default_url is not None or default_run_id is not None or default_directory is not None:
                 raise ValueError("Gateway MCP takes run IDs in its tools and uses only --gateway-url")
             gateway_base, gateway_headers = validate_daemon_url(gateway_url, auth_token_env=auth_token_env)
-            self._gateway = GatewayReader(gateway_base, gateway_headers, transport=gateway_transport)
+            self._gateway = GatewayReader(
+                gateway_base, gateway_headers, transport=gateway_transport,
+                allow_launch=enable_operator_writes,
+            )
             self._gateway_evidence = GatewayEvidence(gateway_base, gateway_headers, transport=gateway_transport)
         self._operator_stream = operator_stream
-        self._operator_tools = enable_operator_tools or enable_operator_writes or operator_stream is not None
+        self._operator_tools = (
+            enable_operator_tools or operator_stream is not None
+            or (enable_operator_writes and gateway_url is None)
+        )
         self._operator_writes = enable_operator_writes
         if self._operator_tools and (gateway_url is not None or default_url is not None):
             raise OperatorError("operator_local_only", "Glyph operator tools require local stdio MCP")
@@ -412,7 +418,11 @@ class McpServer(_SessionWatcherMixin, _ToolsMixin):
             return {
                 "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
                 "structuredContent": payload,
-                "isError": payload.get("schema_version") == "hillclimb.cli.results.v1" and "error" in payload,
+                "isError": (
+                    (payload.get("schema_version") == "hillclimb.cli.results.v1"
+                     or (self._gateway is not None and name in {"run_launch", "run_get"}))
+                    and "error" in payload
+                ),
             }
         if method == "prompts/list":
             return {"prompts": list_skill_prompts()}

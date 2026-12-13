@@ -86,6 +86,24 @@ class RunNotFound(LaunchRefusal):
         )
 
 
+_PROPOSER_GUIDANCE_REFUSAL_CODES = frozenset(
+    {
+        "proposer_guidance_empty",
+        "proposer_guidance_blank_program",
+        "proposer_guidance_invalid_char",
+        "proposer_guidance_reserved_placeholder",
+        "proposer_guidance_program_too_long",
+        "proposer_guidance_blank_lever_name",
+        "proposer_guidance_blank_lever_value",
+        "proposer_guidance_lever_too_long",
+        "proposer_guidance_total_too_long",
+        "proposer_guidance_unknown_lever",
+        "proposer_guidance_invalid_format",
+        "proposer_guidance_conflict",
+        "proposer_guidance_unsupported_algorithm",
+    }
+)
+
 # Typed refusal codes the daemon embeds in its own `Error: "{...}"` line; each is a
 # deterministic configuration refusal (exit 2), the same as the CLI's release refusals.
 DAEMON_TYPED_REFUSAL_CODES = frozenset(
@@ -95,8 +113,68 @@ DAEMON_TYPED_REFUSAL_CODES = frozenset(
         "topology_not_temper_backed",
         "temper_backend_mismatch",
         "temper_backend_required",
+        *_PROPOSER_GUIDANCE_REFUSAL_CODES,
     }
 )
+
+
+def _proposer_guidance_refusal_from_payload(
+    payload: Mapping[str, object],
+    *,
+    fallback_message: str,
+) -> Optional[HillclimbError]:
+    code = payload.get("code")
+    if not isinstance(code, str) or not code.startswith("proposer_guidance_"):
+        return None
+    from .proposer_guidance import ProposerGuidanceValidationError
+
+    message = payload.get("message") or payload.get("detail") or fallback_message
+    raw_field = payload.get("field")
+    field = raw_field if isinstance(raw_field, str) and raw_field.strip() else "proposer_guidance"
+    return ProposerGuidanceValidationError(str(message), code=code, field=field)
+
+
+def _proposer_guidance_refusal_from_daemon_cause(
+    cause: str,
+) -> Optional[HillclimbError]:
+    """Map a structured (or prefixed) daemon `proposer_guidance_*` refusal to a typed Python error."""
+    code, payload = _daemon_refusal(cause)
+    if payload is not None and code.startswith("proposer_guidance_"):
+        return _proposer_guidance_refusal_from_payload(payload, fallback_message=cause)
+    if cause.startswith('Error: "'):
+        try:
+            text = json.loads(cause.removeprefix("Error: "))
+        except json.JSONDecodeError:
+            text = None
+        if isinstance(text, str):
+            prefix, sep, rest = text.partition(":")
+            if sep and prefix.strip() in _PROPOSER_GUIDANCE_REFUSAL_CODES:
+                from .proposer_guidance import ProposerGuidanceValidationError
+
+                clean_code = prefix.strip()
+                field = (
+                    "proposer_guidance.levers"
+                    if clean_code == "proposer_guidance_unknown_lever"
+                    else "proposer_guidance"
+                )
+                return ProposerGuidanceValidationError(
+                    rest.strip() or text, code=clean_code, field=field
+                )
+    return None
+
+
+def _proposer_guidance_refusal_from_http(
+    response: httpx.Response,
+) -> Optional[HillclimbError]:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if isinstance(body, Mapping):
+        return _proposer_guidance_refusal_from_payload(
+            body, fallback_message=f"HTTP {response.status_code}: {response.text}"
+        )
+    return None
 
 
 def _daemon_refusal(cause: str) -> tuple[str, Optional[dict[str, object]]]:
@@ -408,6 +486,9 @@ class Client:
     @staticmethod
     def _ensure_success(response: httpx.Response) -> None:
         if response.is_error:
+            pg_error = _proposer_guidance_refusal_from_http(response)
+            if pg_error is not None:
+                raise pg_error
             raise HillclimbError(f"HTTP {response.status_code}: {response.text}")
 
 
@@ -576,9 +657,11 @@ def _await_spawned_daemon(
     with Client(run, timeout=START_PROBE_SECONDS) as client:
         while time.monotonic() < deadline:
             if process.poll() is not None:
-                raise DaemonExited(
-                    process.returncode, _daemon_exit_cause(log_path, log_offset), log_path
-                )
+                cause = _daemon_exit_cause(log_path, log_offset)
+                pg_error = _proposer_guidance_refusal_from_daemon_cause(cause)
+                if pg_error is not None:
+                    raise pg_error
+                raise DaemonExited(process.returncode, cause, log_path)
             try:
                 status = client.status()
             except HillclimbError as error:

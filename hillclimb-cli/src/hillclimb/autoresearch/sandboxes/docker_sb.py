@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import re
-from pathlib import Path
 import shutil
 import subprocess
 import threading
+from pathlib import Path
 from typing import Any, Callable, Optional
 from uuid import uuid4
 
@@ -15,12 +15,43 @@ from .base import SandboxCleanupError
 from .placement import SandboxPlacement
 from .pooled_base import PooledContainerSandbox, _ManagedSandbox
 
-__all__ = ["DockerSandbox", "recover_docker_leases"]
+__all__ = [
+    "DockerSandbox",
+    "find_created_docker_container",
+    "recover_docker_leases",
+    "task_image_tag",
+]
 
 _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+_CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]+")
 
 _IMAGE_LOCKS_GUARD = threading.Lock()
 _IMAGE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def find_created_docker_container(run_id: str, *, daemon_id: str, name: str) -> str | None:
+    """Recover an ID only when the original daemon, exact name, and run label match."""
+    if not _CONTAINER_NAME.fullmatch(name):
+        return None
+    options = dict(capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+    try:
+        daemon = subprocess.run(["docker", "info", "--format", "{{.ID}}"], **options)
+        if daemon.returncode or not daemon_id or daemon.stdout.strip() != daemon_id:
+            return None
+        result = subprocess.run(
+            ["docker", "container", "inspect", "--format",
+             '{{.Id}} {{.Name}} {{index .Config.Labels "hillclimb.run_id"}}', name],
+            **options,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    fields = result.stdout.split()
+    if result.returncode or len(fields) != 3:
+        return None
+    container_id, observed_name, observed_run_id = fields
+    if not _CONTAINER_ID.fullmatch(container_id) or observed_name != f"/{name}" or observed_run_id != run_id:
+        return None
+    return container_id
 
 
 def recover_docker_leases(
@@ -74,15 +105,15 @@ def _hash_dir(root: Path) -> str:
     h = hashlib.sha256()
     for p in sorted(x for x in root.rglob("*") if x.is_file()):
         h.update(str(p.relative_to(root)).encode("utf-8"))
-        try:
-            st = p.stat()
-            if st.st_size <= 256 * 1024:
-                h.update(p.read_bytes())
-            else:
-                h.update(f"size:{st.st_size}:mtime:{int(st.st_mtime)}".encode("utf-8"))
-        except OSError:
-            pass
+        with p.open("rb") as source:
+            for chunk in iter(lambda: source.read(256 * 1024), b""):
+                h.update(chunk)
     return h.hexdigest()[:10]
+
+
+def task_image_tag(task_name: str, context_dir: Path) -> str:
+    """Return the image cache key the local Docker actor and verifier share."""
+    return f"hc-ar-{task_name}:{_hash_dir(context_dir)}"
 
 
 class DockerSandbox(PooledContainerSandbox):
@@ -166,7 +197,7 @@ class DockerSandbox(PooledContainerSandbox):
         if self._image_tag is not None:
             return
         dockerfile, context_dir = self._resolve_dockerfile(bundle_dir)
-        tag = f"hc-ar-{self.label_slug}:{_hash_dir(context_dir)}"
+        tag = task_image_tag(self.label_slug, context_dir)
         with _image_lock(tag):
             check = self._run_fn(
                 [self._docker_bin, "image", "inspect", tag],
@@ -213,6 +244,8 @@ class DockerSandbox(PooledContainerSandbox):
             "sleep",
             str(sleep_s),
         ]
+        if self._image_tag.startswith("sha256:"):
+            container_options.insert(0, "--pull=never")
         with self._create_lock:
             if self.record_lease is not None:
                 return self._create_recorded_container(cname, container_options)

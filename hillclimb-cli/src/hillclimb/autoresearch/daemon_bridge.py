@@ -25,6 +25,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qs, urlsplit
 
 from .ledger import append_jsonl_record
+from .provenance import sandbox_provider_uses_sandbox
 
 __all__ = ["AutoresearchDaemonBridge", "MAX_COMMAND_BYTES", "MAX_VISUAL_BYTES", "MAX_VISUAL_ROWS"]
 
@@ -235,6 +236,8 @@ class AutoresearchDaemonBridge:
         heartbeat_seconds: float = DEFAULT_HEARTBEAT_SECONDS,
         stop_event: Optional[threading.Event] = None,
         pause_event: Optional[threading.Event] = None,
+        sandbox_provider: Optional[str] = None,
+        uses_sandbox: Optional[bool] = None,
     ) -> None:
         self.run_id = str(run_id)
         self.run_dir = Path(run_dir).expanduser().resolve()
@@ -280,6 +283,15 @@ class AutoresearchDaemonBridge:
         self._max_cost_usd = float(max_cost_usd)
         self._llm_spend_usd: Optional[float] = None
         self._compute_spend_usd: Optional[float] = None
+        self._sandbox_provider: Optional[str] = sandbox_provider
+        self._uses_sandbox: bool = (
+            uses_sandbox
+            if uses_sandbox is not None
+            else sandbox_provider_uses_sandbox(sandbox_provider)
+        )
+        self._spend_unknown: bool = False
+        self._sandbox_spend_unknown: bool = False
+        self._spend_state: Optional[str] = None
         self._seed_score: Optional[float] = None
         self._champion_score: Optional[float] = None
         self._champion_policy_id: Optional[str] = None
@@ -432,8 +444,16 @@ class AutoresearchDaemonBridge:
                     continue
                 if attr == "active_workers":
                     self._active_workers = [dict(w) for w in val]
+                elif attr == "sandbox_spend_unknown":
+                    self._sandbox_spend_unknown = bool(val)
+                    if self._sandbox_spend_unknown:
+                        self._compute_spend_usd = None
+                elif attr == "spend_unknown":
+                    self._spend_unknown = bool(val)
                 elif hasattr(self, f"_{attr}"):
                     setattr(self, f"_{attr}", val)
+            if self._sandbox_spend_unknown:
+                self._compute_spend_usd = None
             docs = (self._build_status_locked(), self._build_visuals_locked()) if persist else None
         if docs is not None:
             self._persist_documents(*docs)
@@ -594,10 +614,29 @@ class AutoresearchDaemonBridge:
             "endpoints": ["/v1/status", "/v1/visuals", "/v1/events", "/v1/commands", "/v1/capabilities"],
         }
 
+    def _spend_unknown_locked(self) -> bool:
+        if (
+            self._spend_unknown
+            or self._sandbox_spend_unknown
+            or self._spend_state in ("unavailable", "unknown")
+        ):
+            return True
+        if self._uses_sandbox and self._compute_spend_usd is None:
+            return True
+        return self._llm_spend_usd is None
+
     def _combined_spend_locked(self) -> Optional[float]:
-        if self._llm_spend_usd is None and self._compute_spend_usd is None:
+        if self._spend_unknown_locked():
             return None
-        return round((self._llm_spend_usd or 0.0) + (self._compute_spend_usd or 0.0), 6)
+        assert self._llm_spend_usd is not None
+        return round(self._llm_spend_usd + (self._compute_spend_usd or 0.0), 6)
+
+    def _spend_state_locked(self) -> str:
+        if self._spend_unknown_locked():
+            if self._spend_state in ("unavailable", "unknown"):
+                return self._spend_state
+            return "unavailable"
+        return self._spend_state or "final"
 
     def _append_event_locked(self, kind: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         self._event_seq += 1
@@ -612,22 +651,30 @@ class AutoresearchDaemonBridge:
 
     def _build_status_locked(self) -> dict[str, Any]:
         combined = self._combined_spend_locked()
+        spend_state = self._spend_state_locked()
         completed = self._status == "completed"
         return {
             "schema": "hillclimb.status.v1", "run_id": self.run_id, "pid": os.getpid(),
             "directory": str(self.run_dir), "socket": str(self._bound_socket),
             "optimizer_type": self.optimizer_type, "algorithm_id": self.algorithm_id,
             "topology": self.topology, "topology_spec": self.topology_spec,
+            **(
+                {"sandbox_provider": self._sandbox_provider}
+                if self._sandbox_provider is not None
+                else {}
+            ),
             "status": self._status, "reason": self._stop_reason, "stop_reason": self._stop_reason,
             "epoch": self._epoch, "step": self._step, "total_steps": self._total_steps,
             "event_seq": self._event_seq, "rollouts_completed": self._rollouts_completed,
             "actors_active": self._actors_active, "actors_done": self._actors_done,
             "actors_planned": self._actors_planned, "total_tokens": self._total_tokens,
-            "spent_micros": int(round(combined * 1_000_000)) if combined is not None else 0,
+            "spent_micros": int(round(combined * 1_000_000)) if combined is not None else None,
             "reserved_micros": 0, "in_doubt_micros": 0,
             "cap_micros": int(round(self._max_cost_usd * 1_000_000)),
-            "spent_usd": combined, "llm_spend_usd": self._llm_spend_usd,
-            "sandbox_spend_usd": self._compute_spend_usd, "cap_usd": self._max_cost_usd,
+            "spent_usd": combined, "combined_spend_usd": combined, "spend_state": spend_state,
+            "llm_spend_usd": self._llm_spend_usd,
+            "sandbox_spend_usd": None if self._sandbox_spend_unknown else self._compute_spend_usd,
+            "cap_usd": self._max_cost_usd,
             "unknown_cost_ops": self._in_doubt_count, "seed_score": self._seed_score,
             "champion_score": self._champion_score, "champion_policy_id": self._champion_policy_id,
             "frozen_policy": self._champion_policy_id if completed else None,

@@ -12,6 +12,7 @@ from ..harbor_context import validate_harbor_context
 from ..local_run_request import build_local_run_request
 from ..logs import PreflightError
 from ..tui_synth_v1 import SynthV1FleetDirectory
+from ..typed_errors import live_execution_required
 from .mcp_backend_handlers import resolve_cloud_bundle_input_files
 from .task_readiness import TaskWorkspaceNotRunnableError, validate_task_workspace
 
@@ -61,7 +62,7 @@ def _has_cloud_value(value: Any) -> bool:
 def launch_run_tool(bridge: Any, args: Mapping[str, Any]) -> dict[str, Any]:
     """Validate and execute the `launch_run` MCP tool for local or cloud targets."""
     if args.get("execution_mode") not in (None, "", "live"):
-        raise ValueError("Only live execution is supported.")
+        raise live_execution_required("Only live execution is supported.")
     fleet_dir = bridge._hooks.get_fleet_directory()
     if not isinstance(fleet_dir, SynthV1FleetDirectory):
         raise ValueError("launch_run requires a synth-v1 server (--url or --cloud-url)")

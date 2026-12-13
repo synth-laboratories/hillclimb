@@ -25,21 +25,14 @@ from ..request.errors import known_u64, unavailable_u64
 from ..sdk import _common as _sdk_common
 from ..sdk import loopback as _sdk_loopback
 from ..sdk.campaign import Campaign
+from ..sdk.heldout import HeldoutStatus, copy_heldout_error
 from ..sdk.receipt import RunReceipt
 from .ar_event_projector import _is_num
 from .daemon_event_stream import DaemonEventStream
 from .specialty_daemon_control import (  # noqa: F401 - re-exported for callers and tests
-    _LAUNCHED_DAEMON_PIDS,
-    _LIVE_DAEMON_LOCK,
-    _LIVE_DAEMON_PIDS,
-    _RESUME_ACK_SECONDS,
-    _launched_daemon_pids,
-    _live_daemon_pids,
-    _NativePauseControl,
-    _reap_if_child,
-    _stop_abandoned_daemons,
-    _stop_daemon_pid,
-    _track_daemon_pid,
+    _LAUNCHED_DAEMON_PIDS, _LIVE_DAEMON_LOCK, _LIVE_DAEMON_PIDS, _RESUME_ACK_SECONDS,
+    _launched_daemon_pids, _live_daemon_pids, _NativePauseControl, _reap_if_child,
+    _stop_abandoned_daemons, _stop_daemon_pid, _track_daemon_pid,
 )
 from .specialty_limits import SpecialtyLimitGuard, positive_limit
 from .store import SwarmsStore
@@ -51,7 +44,7 @@ __all__ = [
     "_GELO_DECISION_SCHEMA", "_GEPA_DECISION_SCHEMA", "_MAPO_DECISION_SCHEMA",
     "_MIPRO_DECISION_SCHEMA", "_NATIVE_DECISION_SCHEMAS", "_OHCO_DECISION_SCHEMA",
     "_NativeDaemonUnconfirmed", "_NativePauseControl", "_SpecialtyDaemonFailure", "_cancelled_specialty_receipt",
-    "_daemon_supports_gateway_wall_policy", "_gelo_paired_evidence", "_gepa_decision_evidence",
+    "_daemon_spend_unknown", "_daemon_supports_gateway_wall_policy", "_gelo_paired_evidence", "_gepa_decision_evidence",
     "_gepa_validation_measurements", "_is_daemon_executable", "_mapo_decision_evidence",
     "_mapo_validation_measurements", "_mipro_decision_evidence", "_mipro_full_validation",
     "_ohco_decision_evidence", "_ohco_validation_measurements", "_run_daemon_specialty_loop",
@@ -74,13 +67,17 @@ class _NativeDaemonUnconfirmed(HillclimbError):
 
 class _SpecialtyDaemonFailure(HillclimbError):
     def __init__(self, detail: str, status: Mapping[str, Any]) -> None:
-        super().__init__(detail)
-        self.status = status
-
+        super().__init__(detail); self.status = status
 
 def _is_daemon_executable(resolved_daemon: str) -> bool:
     p = Path(resolved_daemon)
     return (p.is_file() and os.access(p, os.X_OK)) or (shutil.which(resolved_daemon) is not None)
+
+
+def _daemon_spend_unknown(status: Mapping[str, Any]) -> bool:
+    return status.get("status") == "in_doubt" or any(
+        type(status.get(k)) is int and int(status[k]) > 0 for k in ("unknown_cost_ops", "in_doubt_micros", "reserved_micros")
+    )
 
 
 def _write_specialty_artifacts(
@@ -91,6 +88,8 @@ def _write_specialty_artifacts(
     stop_reason: str, wall_seconds: float, revisions: Sequence[Mapping[str, Any]] = (), refusals: int = 0,
     validation_scores: tuple[float | None, float | None] | None = None,
     champion_policy: Mapping[str, object] | None = None,
+    seed_heldout_score: float | None = None, heldout_status: HeldoutStatus | None = None, heldout_error: Mapping[str, object] | None = None,
+    spend_unknown: bool = False, priced_spend_lower_bound_usd: float | None = None,
 ) -> RunReceipt:
     """Persist `ResearchLogTree`, `summary.json`, and `receipt.json` for a specialty run."""
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -130,8 +129,8 @@ def _write_specialty_artifacts(
         run_id=hillclimb_run_id, status=status, algorithm=canon_algo, topology=plan.topology,
         topology_spec_id=plan.topology_spec_id, best_candidate=dict(best_map), best_candidate_map=dict(best_map),
         champion_policy_id=champion_id, seed_score=seed_score, best_score=best_score, val_scores=dict(val_scores),
-        heldout_score=heldout_score, seed_heldout_score=None,
-        spent_usd_micros=known_u64(max(0, round(spent_usd * 1_000_000))) if spent_usd is not None else unavailable_u64("spend_unreported"),
+        heldout_score=heldout_score, seed_heldout_score=seed_heldout_score, heldout_status=heldout_status, heldout_error=heldout_error,
+        spent_usd_micros=unavailable_u64("spend_unknown") if spend_unknown else (known_u64(max(0, round(spent_usd * 1_000_000))) if spent_usd is not None else unavailable_u64("spend_unreported")),
         tokens_used=known_u64(max(0, int(total_tokens))) if total_tokens is not None else unavailable_u64("tokens_unreported"),
         steps=steps, metric_calls=metric_calls, stop_reason=stop_reason,
         pareto_frontier=tuple(val_scores) if val_scores else (champion_id,),
@@ -143,8 +142,11 @@ def _write_specialty_artifacts(
     )
     summary_doc = {
         "run_id": hillclimb_run_id, "status": status, "optimizer_type": "specialty", "algorithm": canon_algo,
-        "seed_score": seed_score, "best_score": best_score, "heldout_score": heldout_score, "steps": steps,
-        "metric_calls": metric_calls, "total_tokens": receipt.total_tokens, "combined_spend_usd": receipt.spent_usd,
+        "seed_score": seed_score, "best_score": best_score, "heldout_score": heldout_score, "seed_heldout_score": seed_heldout_score,
+        **({"heldout_status": receipt.heldout_status.value} if receipt.heldout_status is not None else {}),
+        **({"heldout_error": copy_heldout_error(heldout_error)} if heldout_error is not None else {}),
+        "steps": steps, "metric_calls": metric_calls, "total_tokens": receipt.total_tokens, "combined_spend_usd": receipt.spent_usd,
+        **({"spend_state": "unavailable", "spend_reason_code": "spend_unknown", **({"priced_spend_lower_bound_usd": priced_spend_lower_bound_usd} if priced_spend_lower_bound_usd is not None else {})} if spend_unknown else {}),
         "champion_policy_id": champion_id, "wall_seconds": round(wall_seconds, 3),
     }
     (run_dir / "summary.json").write_text(json.dumps(summary_doc, indent=2) + "\n", encoding="utf-8")
@@ -781,16 +783,18 @@ def _run_daemon_specialty_loop(
         else (int(status["step"]) if _is_num(status.get("step")) else max(0, len(revisions) - 1))
     )
     calls = int(status["rollouts_completed"]) if isinstance(status.get("rollouts_completed"), int) else total_seen[0]
-    spent_usd = int(status["spent_micros"]) / 1_000_000.0 if (track_spend and _is_num(status.get("spent_micros"))) else None
+    spend_unknown = track_spend and _daemon_spend_unknown(status)
+    raw_spent_usd = int(status["spent_micros"]) / 1_000_000.0 if (track_spend and _is_num(status.get("spent_micros"))) else None
     return _write_specialty_artifacts(
         run_dir=run_dir, hillclimb_run_id=str(camp_uuid), plan=plan, canon_algo=canon_algo,
         status="cancelled" if cancelled else "completed", champion_id=champion_id, best_map=best_map,
         seed_policy_id=seed_pid, seed_score=seed_score, best_score=best_score, val_scores=val_scores,
-        heldout_score=heldout, spent_usd=spent_usd, total_tokens=limit_guard.used(), steps=steps, metric_calls=calls,
+        heldout_score=heldout, spent_usd=None if spend_unknown else raw_spent_usd, total_tokens=limit_guard.used(), steps=steps, metric_calls=calls,
         stop_reason="wall_time_seconds_max" if native_wall_expired else limit_guard.reason if limit_guard.reason else (
             "cancelled" if cancelled else public_stop_reason((algo_vis.get("search_stop_reason") if isinstance(algo_vis, Mapping) else None) or status.get("reason") or status.get("status"))
         ),
         wall_seconds=time.monotonic() - t0, revisions=revisions, validation_scores=validation_scores,
         champion_policy={k: v for k, v in champion_doc.items() if k != "policy_id"} if champion_doc else None,
         refusals=(callback_target.write_mask_refusals if callback_target else 0) + (proposer_srv.write_mask_refusals if proposer_srv else 0),
+        spend_unknown=spend_unknown, priced_spend_lower_bound_usd=raw_spent_usd if spend_unknown else None,
     )
