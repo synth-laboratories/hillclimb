@@ -137,23 +137,41 @@ class PreflightCode(StrEnum):
     RUN_ID_NOT_UUIDV7 = "run_id_not_uuidv7"
     SHOAL_ORIGIN_UNKNOWN = "shoal_origin_unknown"
     SHOAL_GRANT_MISSING = "shoal_grant_missing"
+    CRAFTAX_DOCKER_UNAVAILABLE = "craftax_docker_unavailable"
+    CRAFTAX_IMAGE_UNAVAILABLE = "craftax_image_unavailable"
+    CRAFTAX_IMAGE_DIGEST_MISMATCH = "craftax_image_digest_mismatch"
 
 
-# JSON-mode exit codes, from the CLI's existing taxonomy: 2 usage/request, 3 credentials.
+# JSON-mode exit codes, from the CLI's existing taxonomy: 2 usage/request/preflight, 3 credentials.
 PREFLIGHT_JSON_EXIT_CODES: Mapping[PreflightCode, int] = {
     PreflightCode.INVALID_REQUEST: 2,
     PreflightCode.RUN_ID_NOT_UUIDV7: 2,
     PreflightCode.SHOAL_ORIGIN_UNKNOWN: 2,
     PreflightCode.SHOAL_GRANT_MISSING: 3,
+    PreflightCode.CRAFTAX_DOCKER_UNAVAILABLE: 2,
+    PreflightCode.CRAFTAX_IMAGE_UNAVAILABLE: 2,
+    PreflightCode.CRAFTAX_IMAGE_DIGEST_MISMATCH: 2,
 }
+
+_RESERVED_PREFLIGHT_DETAIL_KEYS = frozenset({"code", "message", "cause", "next_action"})
 
 
 class PreflightError(HillclimbError):
     """Raised when CLI configuration, arguments, or preflight checks fail."""
 
-    def __init__(self, message: str, *, code: PreflightCode = PreflightCode.INVALID_REQUEST) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: PreflightCode = PreflightCode.INVALID_REQUEST,
+        details: Optional[Mapping[str, object]] = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        extra = dict(details) if details is not None else {}
+        overlap = extra.keys() & _RESERVED_PREFLIGHT_DETAIL_KEYS
+        assert not overlap, f"PreflightError details collide with reserved keys: {sorted(overlap)}"
+        self.details: Mapping[str, object] = extra
 
 
 @dataclass(frozen=True, slots=True)

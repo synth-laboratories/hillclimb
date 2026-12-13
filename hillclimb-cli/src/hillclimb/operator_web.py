@@ -1,4 +1,4 @@
-"""Localhost browser dashboard for AR projects and Temper-path runs (read-only).
+"""Localhost browser dashboard for AR projects, Temper runs and native GEPA (read-only).
 
 `hillclimb dashboard --web` serves one self-contained HTML page (inline CSS and JS, no
 external assets) and three JSON endpoints, all bound to 127.0.0.1:
@@ -6,7 +6,7 @@ external assets) and three JSON endpoints, all bound to 127.0.0.1:
 - `GET /api/projects` — the `hillclimb.dashboard.v1` projection of the operator fold,
   each project carrying the runs bound to it (and each Temper run's live summary).
 - `GET /api/projects/<uuid>` — one project row with its runs.
-- `GET /api/runs/<uuid>` — one Temper-path run folded by `operator_web_runs`.
+- `GET /api/runs/<uuid>` — a Temper fold or the native GEPA results and matching Glyph attempts.
 
 Errors are JSON `{"code", "error"}` with the producer's stable code. The fold loader
 and run locator are constructor arguments so tests pass fixtures directly.
@@ -27,6 +27,8 @@ from uuid import UUID
 from .operator_dashboard import DashboardError, project_dashboard
 from .operator_glyph import OperatorError
 from .operator_projects import list_projects
+from .operator_report_runtime import TEMPER_TRANSITIONS
+from .operator_web_gepa import GEPA_RUN_SCHEMA
 from .operator_web_runs import RunViewError, RunViewErrorCode, project_temper_run
 
 __all__ = [
@@ -43,6 +45,7 @@ _PROJECTS_SCHEMA = "hillclimb.dashboard.projects.v1"
 
 FoldLoader = Callable[[], Mapping[str, Any]]
 RunLocator = Callable[[UUID, Path | None], Path]
+NativeRunReader = Callable[[UUID, Path, Mapping[str, Any]], dict[str, Any]]
 
 
 class WebDashboardError(Exception):
@@ -60,18 +63,42 @@ class DashboardSources:
 
     load_fold: FoldLoader
     locate_run: RunLocator
+    read_native_run: NativeRunReader | None = None
 
 
-def _run_summary(run_id: str, directory: Path | None, sources: DashboardSources) -> dict[str, Any]:
+def _run_view(
+    run_id: UUID, recorded: Path | None, fold: Mapping[str, Any], sources: DashboardSources
+) -> dict[str, Any]:
+    directory = sources.locate_run(run_id, recorded)
+    if (
+        sources.read_native_run is not None
+        and not (directory / TEMPER_TRANSITIONS).is_file()
+        and (directory / "ledger.sqlite").is_file()
+    ):
+        return sources.read_native_run(run_id, directory, fold)
+    return project_temper_run(run_id, directory)
+
+
+def _run_summary(
+    run_id: str, directory: Path | None, fold: Mapping[str, Any], sources: DashboardSources
+) -> dict[str, Any]:
     row: dict[str, Any] = {"run_id": run_id, "directory": str(directory) if directory else None}
     try:
-        located = sources.locate_run(UUID(run_id), directory)
-        view = project_temper_run(UUID(run_id), located)
+        view = _run_view(UUID(run_id), directory, fold, sources)
     except ValueError:
         return {**row, "path": "invalid", "error": {"code": "invalid_run_id"}}
     except RunViewError as error:
         path = "native" if error.code is RunViewErrorCode.NOT_TEMPER_RUN else "unavailable"
         return {**row, "path": path, "error": {"code": error.code.value, "message": str(error)}}
+    if view["schema"] == GEPA_RUN_SCHEMA:
+        return {
+            **row,
+            "directory": view["directory"],
+            "path": "gepa",
+            "phase": view["status"],
+            "finished": view["finished"],
+            "rollouts_completed": view["rollouts_completed"],
+        }
     best = max(
         (c["val_score"] for c in view["champions"] if isinstance(c.get("val_score"), (int, float))),
         default=None,
@@ -106,7 +133,8 @@ def project_runs_document(fold: Mapping[str, Any], sources: DashboardSources) ->
     directories = _run_directories(fold)
     return {
         project["project_id"]: [
-            _run_summary(run_id, directories.get(run_id), sources) for run_id in project["run_ids"]
+            _run_summary(run_id, directories.get(run_id), fold, sources)
+            for run_id in project["run_ids"]
         ]
         for project in list_projects(dict(fold))
     }
@@ -124,6 +152,7 @@ def projects_document(sources: DashboardSources) -> dict[str, Any]:
     return {
         "schema": _PROJECTS_SCHEMA,
         "watermark": dashboard["watermark"],
+        "recording_run_id": fold.get("run_id"),
         "projects": [
             {**row, "runs": runs.get(row["project_id"], [])} for row in dashboard["projects"]
         ],
@@ -151,15 +180,20 @@ def _route(path: str, sources: DashboardSources) -> dict[str, Any]:
     if len(parts) == 3 and parts[:2] == ["api", "runs"]:
         run_id = _uuid(parts[2], "run_id")
         try:
-            recorded = _run_directories(sources.load_fold()).get(str(run_id))
+            fold = sources.load_fold()
+            recorded = _run_directories(fold).get(str(run_id))
         except (DashboardError, OperatorError, AttributeError, TypeError):
-            recorded = None  # an unreadable fold still leaves the default run home
+            recorded, fold = None, {}  # an unreadable fold still leaves the default run home
         try:
-            return project_temper_run(run_id, sources.locate_run(run_id, recorded))
+            return _run_view(run_id, recorded, fold, sources)
         except RunViewError as error:
             status = (
                 HTTPStatus.NOT_FOUND
-                if error.code in (RunViewErrorCode.RUN_NOT_FOUND, RunViewErrorCode.NOT_TEMPER_RUN)
+                if error.code in (
+                    RunViewErrorCode.RUN_NOT_FOUND,
+                    RunViewErrorCode.NOT_TEMPER_RUN,
+                    RunViewErrorCode.UNSUPPORTED_NATIVE_ALGORITHM,
+                )
                 else HTTPStatus.SERVICE_UNAVAILABLE
             )
             raise WebDashboardError(error.code.value, str(error), status) from error
@@ -257,6 +291,7 @@ header h1{font-size:16px;margin:0}main{display:grid;grid-template-columns:320px 
 nav{border-right:1px solid var(--line);padding:12px;overflow:auto}section{padding:16px 20px;overflow:auto}
 .card{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:10px 12px;margin-bottom:10px}
 .muted{color:var(--muted)}.run{cursor:pointer;padding:6px 8px;border-radius:4px}.run:hover,.run.sel{background:var(--line)}
+button.run{display:block;width:100%;text-align:left;color:inherit;font:inherit;background:none;border:0}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
 th{font-weight:600;color:var(--muted)}.pill{display:inline-block;padding:0 6px;border-radius:9px;border:1px solid currentColor;font-size:12px}
 .active{color:var(--accent)}.settled{color:var(--ok)}.failed,.reject{color:var(--bad)}.abandoned,.paused{color:var(--warn)}.accept{color:var(--ok)}
@@ -269,30 +304,48 @@ th{font-weight:600;color:var(--muted)}.pill{display:inline-block;padding:0 6px;b
 "use strict";
 const $=(t,a={},...kids)=>{const e=document.createElement(t);for(const[k,v]of Object.entries(a))k==="text"?e.textContent=v:e.setAttribute(k,v);for(const c of kids)if(c!=null)e.append(c);return e;};
 const fmt=v=>v===null||v===undefined?"unknown":typeof v==="number"?(Number.isInteger(v)?String(v):v.toFixed(4)):typeof v==="object"?JSON.stringify(v):String(v);
-let selected=null;
+let selected=new URLSearchParams(location.search).get("run");
 async function getJSON(url){const r=await fetch(url,{cache:"no-store"});const b=await r.json();if(!r.ok)throw new Error(`${b.code}: ${b.error}`);return b;}
 function table(cols,rows){const t=$("table");t.append($("tr",{},...cols.map(c=>$("th",{text:c[0]}))));
  for(const r of rows)t.append($("tr",{},...cols.map(c=>{const v=c[1](r);return v instanceof Node?$("td",{},v):$("td",{text:fmt(v)});})));
  return rows.length?t:$("p",{class:"muted",text:"None recorded."});}
 function pill(text,cls){return $("span",{class:"pill "+(cls||text),text:text});}
+function chooseRun(runId){selected=runId;const url=new URL(location.href);url.searchParams.set("run",runId);history.replaceState(null,"",url);loadRun();loadProjects();}
+function runButton(runId){const el=$("button",{type:"button",class:"run"+(runId===selected?" sel":""),"data-run":runId});
+ el.addEventListener("click",()=>chooseRun(runId));return el;}
 async function loadProjects(){
  const nav=document.getElementById("projects");
  try{const d=await getJSON("/api/projects");document.getElementById("watermark").textContent=`fold watermark ${d.watermark}`;
   nav.replaceChildren();if(!d.projects.length)nav.append($("p",{class:"muted",text:"No AR projects."}));
+  if(d.recording_run_id&&!d.projects.some(p=>p.runs.some(r=>r.run_id===d.recording_run_id))){
+   const el=runButton(d.recording_run_id);el.append("Recorded run ",$("code",{text:d.recording_run_id.slice(0,8)}));nav.append(el);}
   for(const p of d.projects){const c=$("div",{class:"card"});
    c.append($("div",{},$("b",{text:p.name})," ",pill(p.status)));
    c.append($("div",{class:"muted",text:`best ${fmt(p.best_result&&p.best_result.score)} · unread reports ${p.unread_reports}`}));
    for(const m of p.meters)c.append($("div",{class:"muted",text:`${m.meter} ${fmt(m.value)} / ${fmt(m.limit)} ${m.unit} (${m.source})`}));
-   for(const r of p.runs){const el=$("div",{class:"run"+(r.run_id===selected?" sel":""),"data-run":r.run_id});
-    el.append($("code",{text:r.run_id.slice(0,8)})," ",pill(r.path==="temper"?(r.paused?"paused":(r.phase||"unknown")):r.path,r.paused?"paused":""));
+   for(const r of p.runs){const available=r.path==="temper"||r.path==="gepa";
+    const el=available?runButton(r.run_id):$("div",{class:"run","data-run":r.run_id});
+    el.append($("code",{text:r.run_id.slice(0,8)})," ",pill(available?(r.paused?"paused":(r.phase||"unknown")):r.path,r.paused?"paused":""));
     if(r.path==="temper")el.append($("div",{class:"muted",text:`lanes ${r.lane_counts.active}/${r.lane_counts.settled}/${r.lane_counts.failed} · champions ${r.champions} · best ${fmt(r.best_score)}`}));
-    if(r.path==="temper")el.addEventListener("click",()=>{selected=r.run_id;loadRun();loadProjects();});
+    if(r.path==="gepa")el.append($("span",{class:"muted",text:` GEPA · ${r.rollouts_completed} rollouts`}));
     c.append(el);}
    nav.append(c);}
   document.getElementById("status").textContent="";}
  catch(e){document.getElementById("status").textContent=e.message;}}
-async function loadRun(){if(!selected)return;const s=document.getElementById("run");
- try{const v=await getJSON("/api/runs/"+selected);const m=v.machine;s.replaceChildren();
+function renderGepa(s,v){
+ s.append($("h2",{text:`GEPA run ${v.run_id}`}),$("div",{class:"muted",text:v.directory}));
+ const counters=$("div",{class:"counters card"});
+ for(const[label,value]of[["status",v.status],["rollouts",v.rollouts_completed],["cap (USD)",v.cap_micros/1e6],["charged (USD)",v.cost.charged_micros/1e6],["reserved (USD)",v.cost.reserved_micros/1e6],["in doubt (USD)",v.cost.in_doubt_micros/1e6],["unknown costs",v.cost.unknown_cost_ops],["held-out score",v.held_out_score]])
+  counters.append($("div",{},$("b",{text:fmt(value)}),$("span",{class:"muted",text:label})));
+ s.append(counters,$("h2",{text:"Glyph trials"}));
+ if(v.glyph.status!=="observed")s.append($("p",{class:"muted",text:v.glyph.status==="different_run"?"Recording belongs to a different run.":"Glyph evidence unavailable."}));
+ if(v.glyph.watermark!==null)s.append($("p",{class:"muted",text:`Glyph watermark ${v.glyph.watermark}`}));
+ if(v.glyph.trial_count>v.glyph.trials.length)s.append($("p",{class:"muted",text:`${v.glyph.trials.length} of ${v.glyph.trial_count} trials`}));
+ s.append(table([["effect",r=>r.effect_id],["attempt",r=>r.attempt_id],["task",r=>r.task],["split",r=>r.split],["status",r=>r.termination],["score",r=>r.score]],v.glyph.trials));
+}
+async function loadRun(){if(!selected)return;const s=document.getElementById("run"),runId=selected;
+ try{const v=await getJSON("/api/runs/"+encodeURIComponent(runId));if(runId!==selected)return;s.replaceChildren();
+  if(v.algorithm==="gepa"){renderGepa(s,v);return;}const m=v.machine;
   s.append($("h2",{text:`Run ${v.run_id}`}),$("div",{class:"muted",text:v.directory}));
   if(v.paused)s.append($("p",{class:"paused",text:`Paused: ${v.paused.reason}${v.paused.budget?" (spend budget reached)":""}`}));
   const ctr=$("div",{class:"counters card"});
@@ -304,7 +357,7 @@ async function loadRun(){if(!selected)return;const s=document.getElementById("ru
   s.append($("h2",{text:"Applied replies"}),table([["seq",r=>r.seq],["time",r=>r.timestamp_utc],["step",r=>r.step],["report",r=>r.report_id],["operation",r=>r.operation_id]],v.replies_applied));
   s.append($("h2",{text:"Pauses"}),table([["seq",r=>r.seq],["time",r=>r.timestamp_utc],["action",r=>pill(r.action,r.action==="paused"?"paused":"settled")],["reason",r=>r.reason],["detail",r=>r.detail]],v.operator_pauses));
   const torn=v.torn_lines.transitions+v.torn_lines.events;if(torn)s.append($("p",{class:"muted",text:`${torn} torn journal line(s) skipped.`}));}
- catch(e){s.replaceChildren($("p",{class:"err",text:e.message}));}}
-loadProjects();setInterval(()=>{loadProjects();loadRun();},5000);
+ catch(e){if(runId===selected)s.replaceChildren($("p",{class:"err",text:e.message}));}}
+loadProjects();loadRun();setInterval(()=>{loadProjects();loadRun();},5000);
 </script></body></html>
 """

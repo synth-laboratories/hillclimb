@@ -170,6 +170,15 @@ def build_run_snapshot(
         if type(val) is int:
             metadata[key] = val
 
+    from ..proposer_guidance import attach_proposer_guidance_fields
+
+    pg_holder: dict[str, object] = {}
+    plan_doc = plan.to_dict() if plan is not None and hasattr(plan, "to_dict") else None
+    attach_proposer_guidance_fields(pg_holder, sources=[status, plan_doc])
+    if "proposer_guidance" in pg_holder:
+        metadata["proposer_guidance"] = pg_holder["proposer_guidance"]
+        metadata["proposer_guidance_sha256"] = pg_holder["proposer_guidance_sha256"]
+
     snapshot: dict[str, object] = {
         "api_version": SYNTH_V1_API_VERSION,
         "run_id": encode_wire_run_id(run_uuid),
@@ -195,6 +204,9 @@ def build_run_snapshot(
     }
     charge = format_charge(status, is_final=is_terminal)
     snapshot["charge"] = charge
+    if "proposer_guidance" in pg_holder:
+        snapshot["proposer_guidance"] = pg_holder["proposer_guidance"]
+        snapshot["proposer_guidance_sha256"] = pg_holder["proposer_guidance_sha256"]
     if has_error:
         snapshot["failure"] = status.get("daemon_error")
     return snapshot
@@ -278,6 +290,21 @@ def build_run_result_doc(
         "policy_preview": champion.get("policy_preview"),
         "run": snapshot,
     }
-    if receipt is not None and hasattr(receipt, "to_dict"):
-        doc["receipt"] = receipt.to_dict()
+    if receipt is not None:
+        if hasattr(receipt, "to_dict"):
+            doc["receipt"] = receipt.to_dict()
+        elif isinstance(receipt, Mapping):
+            doc["receipt"] = dict(receipt)
+    from ..proposer_guidance import attach_proposer_guidance_fields
+
+    receipt_map = doc.get("receipt") if isinstance(doc.get("receipt"), Mapping) else None
+    plan_doc = plan.to_dict() if plan is not None and hasattr(plan, "to_dict") else None
+    attach_proposer_guidance_fields(doc, sources=[status, receipt_map, snapshot, plan_doc])
+    if "proposer_guidance" in doc and "proposer_guidance" not in snapshot:
+        snapshot["proposer_guidance"] = doc["proposer_guidance"]
+        snapshot["proposer_guidance_sha256"] = doc["proposer_guidance_sha256"]
+        meta = snapshot.get("metadata")
+        if isinstance(meta, dict):
+            meta["proposer_guidance"] = doc["proposer_guidance"]
+            meta["proposer_guidance_sha256"] = doc["proposer_guidance_sha256"]
     return doc

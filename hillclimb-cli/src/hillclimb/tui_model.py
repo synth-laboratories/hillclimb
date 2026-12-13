@@ -575,6 +575,7 @@ class ResearchLogNode:
     wall_seconds: Optional[float] = None
     cost_usd: Optional[float] = None
     summary: Optional[str] = None
+    rejection_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

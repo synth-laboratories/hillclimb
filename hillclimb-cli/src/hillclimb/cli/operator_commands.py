@@ -24,7 +24,9 @@ def _serve_web_dashboard(arguments: argparse.Namespace, stream: Path | None) -> 
     from uuid import UUID
 
     from ..client import Run
+    from ..launcher import default_daemon
     from ..operator_web import DashboardServer, DashboardSources
+    from ..operator_web_gepa import project_gepa_run
 
     if arguments.json:
         raise OperatorError("invalid_arguments", "--web serves HTML; drop --json.")
@@ -34,7 +36,14 @@ def _serve_web_dashboard(arguments: argparse.Namespace, stream: Path | None) -> 
     def locate(run_id: UUID, directory: Path | None) -> Path:
         return Run.locate(run_id, directory).directory
 
-    sources = DashboardSources(load_fold=lambda: read_fold(stream), locate_run=locate)
+    daemon = default_daemon()
+    sources = DashboardSources(
+        load_fold=lambda: read_fold(stream),
+        locate_run=locate,
+        read_native_run=lambda run_id, directory, fold: project_gepa_run(
+            run_id, directory, fold, daemon=daemon, immutable_backup=arguments.immutable_backup
+        ),
+    )
     try:
         server = DashboardServer(sources, port=arguments.port)
     except OSError as error:
@@ -216,6 +225,8 @@ def _execute_operator_view(arguments: argparse.Namespace) -> int:
         try:
             if getattr(arguments, "web", False):
                 return _serve_web_dashboard(arguments, stream)
+            if arguments.immutable_backup:
+                raise OperatorError("invalid_arguments", "--immutable-backup requires --web.")
             if arguments.tui or arguments.rex:
                 if (
                     arguments.json

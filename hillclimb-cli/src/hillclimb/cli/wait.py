@@ -10,6 +10,7 @@ import time
 
 from ..client import READ_TIMEOUT_SECONDS, HillclimbError, Run
 from ..logs import RunStatusKind, TERMINAL_STATUSES, headless_exit_code, open_run_client
+from ..settled_run import read_settled_snapshot
 from .follow import _result
 
 
@@ -43,7 +44,11 @@ def wait_for_run(arguments: argparse.Namespace) -> int:
             run = Run.locate(arguments.run_id, arguments.directory)
             remaining = READ_TIMEOUT_SECONDS if deadline is None else deadline - time.monotonic()
             status = None
-            if remaining > 0 and (run.directory / "ledger.sqlite").is_file():
+            if remaining > 0 and not (run.directory / "ledger.sqlite").is_file():
+                snapshot = read_settled_snapshot(run.directory, run.run_id)
+                if snapshot is not None:
+                    status = dict(snapshot.status)
+            if status is None and remaining > 0 and (run.directory / "ledger.sqlite").is_file():
                 try:
                     raw = subprocess.check_output(
                         [arguments.daemon, "status", "--directory", str(run.directory), "--run-id", run_id],

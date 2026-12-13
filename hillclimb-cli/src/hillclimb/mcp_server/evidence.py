@@ -14,7 +14,6 @@ not load the TUI package.
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
@@ -146,11 +145,10 @@ def parse_offset_cursor(raw: object, *, run_uuid: UUID) -> int:
 
 
 def _status_run_id(directory: Path) -> str | None:
-    status_path = directory / "status.json"
-    if not status_path.is_file():
-        return None
+    from ..tui_sources import read_local_snapshot_document
+
     try:
-        doc = json.loads(status_path.read_text(encoding="utf-8"))
+        doc, _ = read_local_snapshot_document(directory)
     except (OSError, ValueError):
         return None
     raw = doc.get("run_id") if isinstance(doc, Mapping) else None
@@ -158,7 +156,7 @@ def _status_run_id(directory: Path) -> str | None:
 
 
 def refuse_directory_of_other_run(run_uuid: UUID, directory: Path) -> None:
-    """Refuse a `directory` whose `status.json` names a different run than `run_uuid`."""
+    """Refuse a directory whose status or terminal receipt names a different run."""
     owner = _status_run_id(directory)
     if owner is None:
         return
@@ -170,7 +168,7 @@ def refuse_directory_of_other_run(run_uuid: UUID, directory: Path) -> None:
         raise EvidenceRefusal(
             EvidenceRefusalCode.RUN_DIRECTORY_MISMATCH,
             f"directory belongs to run {encode_wire_run_id(owner_uuid)}, not {encode_wire_run_id(run_uuid)}",
-            "Pass the run_id recorded in the directory's status.json, or omit directory.",
+            "Pass the run_id recorded in the directory's status or receipt, or omit directory.",
             encode_wire_run_id(run_uuid),
         )
 
@@ -189,19 +187,19 @@ def observe_local_run(run_uuid: UUID, run_dir: Path | None) -> RunObservation:
         )
     refuse_directory_of_other_run(run_uuid, run_dir)
     try:
-        observation = LocalSnapshotRunSource(run_dir).observe()
-    except FileNotFoundError as error:
+        observation = LocalSnapshotRunSource(run_dir, expected_run_id=run_uuid).observe()
+    except OSError as error:
         raise EvidenceRefusal(
             EvidenceRefusalCode.RUN_EVIDENCE_UNAVAILABLE,
-            f"run {wire} has no readable status.json: {error}",
-            "Wait for the run to write status.json, or check the directory.",
+            f"run {wire} has no readable status or terminal receipt: {error}",
+            "Wait for the run to publish evidence, or check the directory.",
             wire,
         ) from error
     except ValueError as error:
         raise EvidenceRefusal(
             EvidenceRefusalCode.RUN_EVIDENCE_UNAVAILABLE,
-            f"run {wire} status could not be parsed: {error}",
-            "Inspect status.json in the run directory.",
+            f"run {wire} snapshot could not be parsed: {error}",
+            "Inspect status.json or receipt.json in the run directory.",
             wire,
         ) from error
     return observation
@@ -257,6 +255,7 @@ def read_research_log_document(
                 "delta": node.delta,
                 "worker_id": node.worker_id,
                 "is_failure": failed,
+                **({"rejection_reason": node.rejection_reason} if node.rejection_reason is not None else {}),
             }
         )
     has_more = page.next_line is not None
@@ -337,7 +336,8 @@ def evidence_tool_definitions() -> list[dict[str, object]]:
             "description": (
                 "Read one cursor page of a run's research log: experiment lineage, scores "
                 "(null = unknown), failed and invalid evaluations, exact line references, and the "
-                "log revision. Pass next_cursor to continue."
+                "log revision. Callback rejections may include a public rejection_reason. "
+                "Pass next_cursor to continue."
             ),
             "inputSchema": {
                 "type": "object",

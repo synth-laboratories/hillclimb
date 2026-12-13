@@ -38,6 +38,9 @@ _TERMINAL_PHASES = frozenset({"completed", "cancelled", "failed"})
 class RunViewErrorCode(StrEnum):
     RUN_NOT_FOUND = "run_not_found"
     NOT_TEMPER_RUN = "not_temper_run"
+    UNSUPPORTED_NATIVE_ALGORITHM = "unsupported_native_algorithm"
+    NATIVE_RESULTS_UNAVAILABLE = "native_results_unavailable"
+    GLYPH_EVIDENCE_INVALID = "glyph_evidence_invalid"
     JOURNAL_TOO_LARGE = "journal_too_large"
     JOURNAL_UNREADABLE = "journal_unreadable"
 

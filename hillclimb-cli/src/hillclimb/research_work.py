@@ -14,9 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from .evaluation_progress import EvaluationProgress, merge_evaluation_progress
+from .research_board_state import SCHEMA as SCHEMA
+from .research_board_state import ResearchBoardStateError as ResearchBoardStateError
+from .research_board_state import decode_board_state, new_board_state
+from .research_board_state import snapshot_view as snapshot_view
 
 RESEARCH_EVENT = "run.research"
-SCHEMA = "hillclimb.research.v1"
 BOARD_NAME = "research.sqlite"
 MAX_HISTORY = 128
 ACHIEVEMENTS = frozenset({
@@ -73,39 +76,6 @@ def _finish_attempt_trials(state: dict[str, Any], attempt: str, *, timed_out: bo
     for plan in state.get("experiments", {}).values():
         if plan["attempt_id"] == attempt:
             plan["closed"] = True
-
-
-def _default_state() -> dict[str, Any]:
-    return {
-        "schema_version": SCHEMA, "revision": 0, "closed": False, "roles": {},
-        "objectives": {}, "tasks": {}, "attempts": {}, "messages": {},
-        "findings": [], "measurements": [], "evaluations": {}, "milestones": {}, "candidates": {},
-        "experiments": {}, "trials": {}, "handoffs": {},
-    }
-
-
-def snapshot_view(state: dict[str, Any], *, operator_view: bool = False) -> dict[str, Any]:
-    """Project run activity, with recent message content reserved for the operator."""
-    return {
-        **{key: state[key] for key in (
-            "schema_version", "revision", "closed", "objectives", "tasks", "measurements", "evaluations", "milestones",
-        )},
-        "findings": state["findings"][-32:],
-        "attempts": list(state["attempts"].values())[-32:],
-        "candidates": list(state.get("candidates", {}).values())[-32:],
-        "experiments": state.get("experiments", {}),
-        "trials": state.get("trials", {}),
-        "handoffs": list(state.get("handoffs", {}).values()),
-        **({"coordination": [
-            {"id": m["id"], "sender": m["sender"], "recipient": m["recipient"], "text": m["text"]}
-            for m in state["messages"].values()
-        ][-8:]} if operator_view else {}),
-        "message_counts": {
-            "stored": len(state["messages"]),
-            "read": sum(len(m["read"]) for m in state["messages"].values()),
-            "acted": sum(len(m["acted"]) for m in state["messages"].values()),
-        },
-    }
 
 
 def _formula(achievement: str, prerequisite: str | None, by_step: int | None = None) -> str:
@@ -192,7 +162,7 @@ class ResearchBoard:
             )
             conn.execute("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, reply TEXT NOT NULL)")
             row = conn.execute("SELECT state FROM board WHERE id = 1").fetchone()
-            state = json.loads(row[0]) if row else _default_state()
+            state = decode_board_state(row[0]) if row else new_board_state()
             if operation is not None:
                 prior = conn.execute("SELECT reply FROM operations WHERE id = ?", (operation,)).fetchone()
                 if prior:
@@ -209,11 +179,11 @@ class ResearchBoard:
 
     def state(self) -> dict[str, Any]:
         if not self.path.is_file():
-            return _default_state()
+            return new_board_state()
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as conn:
             table = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'board'").fetchone()
             row = conn.execute("SELECT state FROM board WHERE id = 1").fetchone() if table else None
-        return json.loads(row[0]) if row else _default_state()
+        return decode_board_state(row[0]) if row else new_board_state()
 
     def changes(self, after: int, through: int) -> list[dict[str, Any]]:
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as conn:
@@ -248,11 +218,20 @@ class ResearchBoard:
 
         self._mutate("research.initialized", change)
 
-    def publish(self, message_id: str, text: str, *, recipient: str = "run", sender: str = "operator") -> None:
+    def publish(
+        self, message_id: str, text: str, *, recipient: str = "run", sender: str = "operator",
+        allow_new: bool = True,
+    ) -> bool:
+        """Confirm the exact message was retained, including when replayed after closeout."""
         message_id, text, recipient = _id(message_id), _text(text, 8192), _id(recipient)
 
         def change(state: dict[str, Any]) -> dict[str, Any] | None:
-            if state["closed"] or message_id in state["messages"]:
+            previous = state["messages"].get(message_id)
+            if previous is not None:
+                if (previous["text"], previous["sender"], previous["recipient"]) != (text, sender, recipient):
+                    raise ValueError(f"Research message {message_id} has a different retained body")
+                return None
+            if state["closed"] or not allow_new:
                 return None
             state["messages"][message_id] = {
                 "id": message_id, "text": text, "sender": sender, "recipient": recipient,
@@ -260,7 +239,8 @@ class ResearchBoard:
             }
             return {"message_id": message_id}
 
-        self._mutate("message.stored", change)
+        state, _ = self._mutate("message.stored", change)
+        return message_id in state["messages"]
 
     def adopt_handoff(self, handoff: dict[str, Any]) -> dict[str, Any]:
         """Register a validated handoff after its files are available on the host."""

@@ -17,7 +17,8 @@ from ..autoresearch.mcp_bridge import start_autoresearch_mcp_session, start_plan
 from ..autoresearch.request import (
     is_autoresearch_algorithm, is_autoresearch_config_mapping, requested_autoresearch_admission,
 )
-from ..client import Event, HillclimbError, Run, launch
+from ..client import DaemonNotRunning, Event, HillclimbError, Run, launch
+from ..settled_run import read_settled_events
 from ..config_toml import (
     OptimizerConfig,
     compile_optimizer_toml_to_campaign,
@@ -27,6 +28,7 @@ from ..config_toml import (
 )
 from ..config_toml.compile import require_live_campaign
 from ..target_admission import require_container_target_capabilities
+from ..typed_errors import live_execution_required
 from ..logs import HttpClient, format_event_line, validate_daemon_url
 from ..removed_knobs import reject_plateau_rounds, reject_rounds
 from ..request import (
@@ -139,9 +141,10 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
         req_path = arguments.get("request_path")
         config_path = arguments.get("config_path")
         config_obj = arguments.get("config")
+        top_proposer_guidance = arguments.get("proposer_guidance")
         exec_mode_raw = arguments.get("execution_mode")
         if exec_mode_raw not in (None, "live"):
-            raise ValueError("Only live execution is supported.")
+            raise live_execution_required("Only live execution is supported.")
         dry_run = bool(arguments.get("dry_run", False))
         directory_raw = arguments.get("directory")
         directory = Path(str(directory_raw)).expanduser().resolve() if directory_raw is not None else None
@@ -205,9 +208,19 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
                     v2_req = run_request_from_mapping(src_map)
                     base_dir = directory
                 if v2_req.execution_mode is not ExecutionMode.LIVE:
-                    raise ValueError("Only live execution is supported. Set execution_mode='live' in the run request.")
+                    raise live_execution_required("Only live execution is supported. Set execution_mode='live' in the run request.")
                 if arguments.get("random_seed") is not None:
                     v2_req = replace(v2_req, random_seed=int(arguments["random_seed"]))  # type: ignore[arg-type]
+                if top_proposer_guidance is not None:
+                    from ..proposer_guidance import resolve_proposer_guidance_conflict
+
+                    merged_pg = resolve_proposer_guidance_conflict(
+                        top_proposer_guidance,
+                        v2_req.proposer_guidance,
+                        top_field="proposer_guidance",
+                        nested_field="request.proposer_guidance",
+                    )
+                    v2_req = replace(v2_req, proposer_guidance=merged_pg)
                 if _experimental_argument(arguments):
                     v2_req = replace(v2_req, experimental=True)
                 resolved_plan = plan_run(v2_req, base_dir=base_dir, interactive_tty=True)
@@ -396,6 +409,20 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
                     )
                 else:
                     campaign = dict(ar_doc)
+                if top_proposer_guidance is not None:
+                    from ..proposer_guidance import resolve_proposer_guidance_conflict
+
+                    merged_pg = resolve_proposer_guidance_conflict(
+                        top_proposer_guidance,
+                        campaign.get("proposer_guidance"),
+                        top_field="proposer_guidance",
+                        nested_field="config.proposer_guidance",
+                    )
+                    if merged_pg is not None:
+                        campaign["proposer_guidance"] = merged_pg.to_dict()
+                from ..proposer_guidance import normalize_campaign_proposer_guidance
+
+                normalize_campaign_proposer_guidance(campaign)
                 campaign["run_id"] = str(run_uuid)
                 require_container_target_capabilities(campaign)
                 run.directory.parent.mkdir(parents=True, exist_ok=True)
@@ -461,40 +488,48 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
     ) -> dict[str, object]:
         if session.autoresearch_session is not None:
             return session.autoresearch_session.tail_events(after_seq=after_seq, limit=limit)
-        with session.open_client() as client:
-            status = dict(client.status())
-            server_seq = status.get("event_seq")
-            target_seq = int(server_seq) if isinstance(server_seq, int) else None
-            if target_seq is not None and after_seq >= target_seq:
-                return {
-                    "run_id": session.run_id,
-                    "after_seq": after_seq,
-                    "events": [],
-                    "next_seq": after_seq,
-                    "has_more": False,
-                }
-            with session.condition:
-                watcher_alive = session.watcher_thread is not None and session.watcher_thread.is_alive()
-                if watcher_alive and target_seq is not None:
-                    desired_seq = min(target_seq, after_seq + limit)
-                    if session.cursor < desired_seq:
-                        session.condition.wait(timeout=0.5)
-                buffered = [dict(ev) for ev in session.events if int(ev.get("seq", 0)) > after_seq]
-                earliest_buffered = int(session.events[0]["seq"]) if session.events else None
-            if buffered and (earliest_buffered is None or after_seq + 1 >= earliest_buffered):
-                page = buffered[:limit]
-            else:
-                page = []
-                for frame in client.event_frames(after_seq=after_seq):
-                    if frame is None:
-                        if target_seq is None or len(page) > 0:
+        try:
+            with session.open_client() as client:
+                status = dict(client.status())
+                server_seq = status.get("event_seq")
+                target_seq = int(server_seq) if isinstance(server_seq, int) else None
+                if target_seq is not None and after_seq >= target_seq:
+                    return {
+                        "run_id": session.run_id,
+                        "after_seq": after_seq,
+                        "events": [],
+                        "next_seq": after_seq,
+                        "has_more": False,
+                    }
+                with session.condition:
+                    watcher_alive = session.watcher_thread is not None and session.watcher_thread.is_alive()
+                    if watcher_alive and target_seq is not None:
+                        desired_seq = min(target_seq, after_seq + limit)
+                        if session.cursor < desired_seq:
+                            session.condition.wait(timeout=0.5)
+                    buffered = [dict(ev) for ev in session.events if int(ev.get("seq", 0)) > after_seq]
+                    earliest_buffered = int(session.events[0]["seq"]) if session.events else None
+                if buffered and (earliest_buffered is None or after_seq + 1 >= earliest_buffered):
+                    page = buffered[:limit]
+                else:
+                    page = []
+                    for frame in client.event_frames(after_seq=after_seq):
+                        if frame is None:
+                            if target_seq is None or len(page) > 0:
+                                break
+                            continue
+                        item = dict(frame.envelope)
+                        item["seq"] = frame.seq
+                        page.append(item)
+                        if len(page) >= limit or (target_seq is not None and target_seq > 0 and frame.seq >= target_seq):
                             break
-                        continue
-                    item = dict(frame.envelope)
-                    item["seq"] = frame.seq
-                    page.append(item)
-                    if len(page) >= limit or (target_seq is not None and target_seq > 0 and frame.seq >= target_seq):
-                        break
+        except DaemonNotRunning:
+            settled = self._read_settled_session(session)
+            if settled is None:
+                raise
+            settled_events = read_settled_events(settled.directory, UUID(session.run_id), after_seq=after_seq)
+            page = [{**dict(ev.envelope), "seq": ev.seq} for ev in settled_events[:limit]]
+            target_seq = settled_events[-1].seq if settled_events else after_seq
         formatted = [{**item, "formatted": format_event_line(item)} for item in page]
         next_seq = int(formatted[-1]["seq"]) if formatted else after_seq
         has_more = target_seq is not None and next_seq < target_seq
@@ -571,21 +606,40 @@ class _ToolsMixin(_OperatorIoMixin, _OperatorControlMixin):
                 "count": min(len(failures), limit),
             }
 
-        with session.open_client() as client:
-            status = dict(client.status())
-            run_dir = session.directory or (
-                Path(str(status["directory"])) if status.get("directory") else None
-            )
-            if run_dir is not None and (run_dir / "ledger.sqlite").is_file():
-                failures = _inspect_ledger_failures(run_dir, policy_id=policy_id, limit=limit)
+        try:
+            with session.open_client() as client:
+                status = dict(client.status())
+                run_dir = session.directory or (
+                    Path(str(status["directory"])) if status.get("directory") else None
+                )
+                if run_dir is not None and (run_dir / "ledger.sqlite").is_file():
+                    failures = _inspect_ledger_failures(run_dir, policy_id=policy_id, limit=limit)
+                else:
+                    try:
+                        visuals = client.visuals()
+                    except HillclimbError as error:
+                        if "HTTP 404" not in str(error):
+                            raise
+                        visuals = {}
+                    failures = _inspect_visual_failures(visuals, policy_id=policy_id, limit=limit)
+        except DaemonNotRunning:
+            settled = self._read_settled_session(session)
+            if settled is None:
+                raise
+            if (settled.directory / "ledger.sqlite").is_file():
+                failures = _inspect_ledger_failures(settled.directory, policy_id=policy_id, limit=limit)
             else:
-                try:
-                    visuals = client.visuals()
-                except HillclimbError as error:
-                    if "HTTP 404" not in str(error):
-                        raise
-                    visuals = {}
-                failures = _inspect_visual_failures(visuals, policy_id=policy_id, limit=limit)
+                settled_events = read_settled_events(settled.directory, UUID(session.run_id), after_seq=0)
+                failures = []
+                for ev in settled_events:
+                    row = ev.envelope
+                    if not isinstance(row, Mapping) or row.get("split") == "final_test":
+                        continue
+                    ev_pol = row.get("policy_id") or row.get("child")
+                    if policy_id is not None and ev_pol != policy_id:
+                        continue
+                    if any(tok in str(row.get("kind") or "") for tok in ("fail", "reject", "error", "dead_end", "abort", "disqualif")):
+                        failures.append(dict(row))
         return {
             "run_id": session.run_id,
             "policy_id": policy_id,

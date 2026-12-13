@@ -7,7 +7,6 @@ import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -24,6 +23,12 @@ from ..temper_boxes import (
     validate_temper_box_spec,
 )
 from .store_schema import dumps_json
+from .temper_firing import (
+    PendingTemperFiringRecord,
+    TemperBoxFiring,
+    decode_firing_row,
+    migrate_firing_outbox,
+)
 from .wire import new_wire_id, utc_now_rfc3339
 
 __all__ = [
@@ -38,7 +43,6 @@ __all__ = [
 ]
 
 _UNSET = object()
-
 _TEMPER_BOX_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS temper_boxes (
     seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -100,39 +104,16 @@ CREATE TABLE IF NOT EXISTS temper_box_firings (
 );
 CREATE INDEX IF NOT EXISTS idx_temper_box_firings_run_id ON temper_box_firings(run_id, seq_id);
 CREATE INDEX IF NOT EXISTS idx_temper_box_firings_box_id ON temper_box_firings(box_id, seq_id);
+
+-- MigrationClass: Expand
+CREATE TABLE IF NOT EXISTS temper_firing_outbox (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    firing_id TEXT NOT NULL UNIQUE,
+    run_id TEXT,
+    firing_json TEXT NOT NULL,
+    box_json TEXT NOT NULL
+);
 """
-
-
-@dataclass(frozen=True, slots=True)
-class TemperBoxFiring:
-    """Durable, idempotent record of one server-evaluated Temper Box firing and wake route."""
-
-    firing_id: str
-    box_id: str
-    run_id: Optional[str]
-    trigger_event_id: str
-    receipt_id: Optional[str]
-    recipient_kind: OwnerKind
-    recipient_id: str
-    route: str
-    payload: Mapping[str, Any]
-    fired_at_epoch_s: float
-    created_at: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "firing_id": self.firing_id,
-            "box_id": self.box_id,
-            "run_id": self.run_id,
-            "trigger_event_id": self.trigger_event_id,
-            "receipt_id": self.receipt_id,
-            "recipient_kind": self.recipient_kind.value,
-            "recipient_id": self.recipient_id,
-            "route": self.route,
-            "payload": dict(self.payload),
-            "fired_at_epoch_s": self.fired_at_epoch_s,
-            "created_at": self.created_at,
-        }
 
 
 class TemperBoxError(Exception):
@@ -276,22 +257,6 @@ def _decode_receipt_row(row: sqlite3.Row) -> BoxReceipt:
     )
 
 
-def _decode_firing_row(row: sqlite3.Row) -> TemperBoxFiring:
-    return TemperBoxFiring(
-        firing_id=str(row["firing_id"]),
-        box_id=str(row["box_id"]),
-        run_id=str(row["run_id"]) if row["run_id"] is not None else None,
-        trigger_event_id=str(row["trigger_event_id"]),
-        receipt_id=str(row["receipt_id"]) if row["receipt_id"] is not None else None,
-        recipient_kind=parse_owner_kind(str(row["recipient_kind"])),
-        recipient_id=str(row["recipient_id"]),
-        route=str(row["route"]),
-        payload=json.loads(str(row["payload_json"])),
-        fired_at_epoch_s=float(row["fired_at"]),
-        created_at=str(row["created_at"]),
-    )
-
-
 def _parse_actor(actor_kind: OwnerKind | str, actor_id: str) -> tuple[OwnerKind, str]:
     try:
         kind = parse_owner_kind(actor_kind)
@@ -324,8 +289,14 @@ class TemperBoxStore:
         self._lock = threading.RLock()
         self._closed = False
         self._write_conn = self._open_write_connection()
-        with self._lock:
+        try:
             self._write_conn.executescript(_TEMPER_BOX_SCHEMA_SQL)
+            with self._write_conn:
+                self._write_conn.execute("BEGIN IMMEDIATE")
+                migrate_firing_outbox(self._write_conn)
+        except BaseException:
+            self._write_conn.close()
+            raise
 
     def _open_write_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), check_same_thread=False, isolation_level=None)
@@ -763,18 +734,25 @@ class TemperBoxStore:
                     )
                 if receipt is not None:
                     self._insert_receipt_locked(receipt, now)
-                if firing is not None:
-                    self._insert_firing_locked(firing, now)
                 row = self._write_conn.execute(
                     "SELECT * FROM temper_boxes WHERE box_id = ?", (box_id,)
                 ).fetchone()
+                assert row is not None
+                updated = _decode_box_row(row)
+                if firing is not None:
+                    self._insert_firing_locked(firing, now)
+                    if firing.run_id is not None:
+                        self._write_conn.execute(
+                            "INSERT INTO temper_firing_outbox (firing_id, run_id, firing_json, box_json) "
+                            "VALUES (?, ?, ?, ?)",
+                            (firing.firing_id, firing.run_id, dumps_json(firing.to_dict()), dumps_json(updated.to_dict())),
+                        )
                 self._write_conn.commit()
             except BaseException:
                 if self._write_conn.in_transaction:
                     self._write_conn.rollback()
                 raise
-        assert row is not None
-        return _decode_box_row(row), firing is not None
+        return updated, firing is not None
 
     def delete_box(
         self,
@@ -961,7 +939,7 @@ class TemperBoxStore:
             ).fetchall()
         finally:
             conn.close()
-        return [_decode_firing_row(r) for r in rows]
+        return [decode_firing_row(r) for r in rows]
 
     def get_firing(self, firing_id: str) -> Optional[TemperBoxFiring]:
         """Return a durable `TemperBoxFiring` by `firing_id`, or `None` when absent."""
@@ -974,4 +952,15 @@ class TemperBoxStore:
             ).fetchone()
         finally:
             conn.close()
-        return _decode_firing_row(row) if row is not None else None
+        return decode_firing_row(row) if row is not None else None
+
+    def pending_firing_projections(self) -> list[PendingTemperFiringRecord]:
+        with closing(self._open_read_connection()) as conn:
+            rows = conn.execute(
+                "SELECT firing_id, run_id, firing_json, box_json FROM temper_firing_outbox ORDER BY sequence",
+            ).fetchall()
+        return [PendingTemperFiringRecord(*row) for row in rows]
+
+    def acknowledge_firing_projection(self, firing_id: str) -> None:
+        with self._lock, self._write_conn:
+            self._write_conn.execute("DELETE FROM temper_firing_outbox WHERE firing_id = ?", (firing_id,))

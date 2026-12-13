@@ -214,6 +214,7 @@ class PooledContainerSandbox(SandboxBackend):
         self._next_slot_idx = 0
         self._sandbox_seconds: float = 0.0
         self._estimated_compute_usd: Optional[float] = None
+        self._compute_cost_unmeasured: bool = False
         self._llm_cost_usd_sum: Optional[float] = None
         self.sandboxes_created: int = 0
         self.actors_executed: int = 0
@@ -279,6 +280,16 @@ class PooledContainerSandbox(SandboxBackend):
             cpus=self.placement.cpus,
             memory_gib=self.placement.memory_mb / 1024.0,
         )
+
+    def _record_compute_cost(self, wall_s: float) -> Optional[float]:
+        est = self._compute_cost_usd(wall_s)
+        with self._lock:
+            self._sandbox_seconds += wall_s
+            if est is None:
+                self._compute_cost_unmeasured = True
+            else:
+                self._estimated_compute_usd = round((self._estimated_compute_usd or 0.0) + est, 6)
+        return est
 
     def _extra_metadata(self, entry: _ManagedSandbox) -> dict[str, Any]:
         del entry
@@ -641,10 +652,13 @@ class PooledContainerSandbox(SandboxBackend):
         )
         provider_errors = self._provider_errors() + (subprocess.SubprocessError,)
 
+        sandbox_created = False
+
         def failure(
             stage: str, detail: str, *, timed_out: bool = False, not_started: bool = False,
         ) -> SandboxExecutionResult:
             elapsed = time.monotonic() - started
+            est = 0.0 if (not_started or not sandbox_created) else self._record_compute_cost(elapsed)
             self._emit_eval_progress(
                 on_progress,
                 evaluation_id=eval_id,
@@ -657,8 +671,14 @@ class PooledContainerSandbox(SandboxBackend):
             return SandboxExecutionResult(
                 SandboxStatus.TIMED_OUT if timed_out else SandboxStatus.FAILED,
                 124 if timed_out else None, None, None, elapsed,
+                compute_cost_micros=usd_to_micros(est),
+                compute_cost_usd=est,
                 diagnostics=(f"{label} verifier {stage}: {detail}",),
-                metadata={"verifier_failure_stage": stage, "verification_not_started": not_started},
+                metadata={
+                    "verifier_failure_stage": stage,
+                    "verification_not_started": not_started,
+                    "sandbox_provider": self.placement.describe(self.provider),
+                },
             )
 
         with ExitStack() as stack:
@@ -685,6 +705,7 @@ class PooledContainerSandbox(SandboxBackend):
                     return failure("setup", "run stopped before sandbox startup", timed_out=True, not_started=True)
                 step = "sandbox startup"
                 entry = self._create_sandbox(lifetime_seconds=timeout + 120)
+                sandbox_created = True
                 stack.callback(self._terminate_entry, entry)
                 sb = entry.sandbox
                 step = "workspace preparation"
@@ -784,9 +805,15 @@ class PooledContainerSandbox(SandboxBackend):
                             )
                     except provider_errors:
                         _LOGGER.warning("Could not run public diagnostics for %s", effective_slot, exc_info=True)
+            est = self._record_compute_cost(elapsed)
             return SandboxExecutionResult(
                 SandboxStatus.COMPLETED, rc, score, score * 100.0, elapsed,
-                metadata={"sealed_wall_seconds": sealed_wall_seconds},
+                compute_cost_micros=usd_to_micros(est),
+                compute_cost_usd=est,
+                metadata={
+                    "sealed_wall_seconds": sealed_wall_seconds,
+                    "sandbox_provider": self.placement.describe(self.provider),
+                },
             )
 
     def execute_bundle(
@@ -1000,9 +1027,13 @@ class PooledContainerSandbox(SandboxBackend):
 
             admitted = dispatch.enter_context(admit_dispatch()) if admit_dispatch is not None else True
             if not admitted or (stop_event is not None and stop_event.is_set()):
+                wall_s = time.monotonic() - t0
+                est = self._record_compute_cost(wall_s)
                 return SandboxExecutionResult(
                     status=SandboxStatus.TIMED_OUT, exit_code=None, score=None, raw_score=None,
-                    wall_seconds=time.monotonic() - t0, diagnostics=("Run stopped before actor launch",),
+                    wall_seconds=wall_s, compute_cost_micros=usd_to_micros(est), compute_cost_usd=est,
+                    diagnostics=("Run stopped before actor launch",),
+                    metadata={"sandbox_provider": self.placement.describe(self.provider)},
                 )
             with entry.phase_cond:
                 while entry.verify_active > 0:
@@ -1010,17 +1041,25 @@ class PooledContainerSandbox(SandboxBackend):
                 entry.codex_active += 1
             try:
                 if stop_event is not None and stop_event.is_set():
+                    wall_s = time.monotonic() - t0
+                    est = self._record_compute_cost(wall_s)
                     return SandboxExecutionResult(
                         status=SandboxStatus.TIMED_OUT, exit_code=None, score=None, raw_score=None,
-                        wall_seconds=time.monotonic() - t0, diagnostics=("Run stopped while waiting to launch actor",),
+                        wall_seconds=wall_s, compute_cost_micros=usd_to_micros(est), compute_cost_usd=est,
+                        diagnostics=("Run stopped while waiting to launch actor",),
+                        metadata={"sandbox_provider": self.placement.describe(self.provider)},
                     )
                 if remaining_wall is not None:
                     rem_wall = float(remaining_wall())
                     if is_seed:
                         if rem_wall <= 0:
+                            wall_s = time.monotonic() - t0
+                            est = self._record_compute_cost(wall_s)
                             return SandboxExecutionResult(
-                                SandboxStatus.TIMED_OUT, None, None, None, time.monotonic() - t0,
+                                SandboxStatus.TIMED_OUT, None, None, None, wall_s,
+                                compute_cost_micros=usd_to_micros(est), compute_cost_usd=est,
                                 diagnostics=("Run wall deadline reached before seed actor launch",),
+                                metadata={"sandbox_provider": self.placement.describe(self.provider)},
                             )
                         seed_reserve = int(min(30.0, max(0.0, rem_wall * 0.1)))
                         agent_timeout_sec = max(1, min(int(agent_timeout_sec), max(1, int(rem_wall) - seed_reserve)))
@@ -1028,10 +1067,16 @@ class PooledContainerSandbox(SandboxBackend):
                         reserve = CRAFTAX_SWARM_CLOSEOUT_SECONDS if checkpoint_only else verification_reserve_seconds
                         agent_timeout_sec = min(int(agent_timeout_sec), int(rem_wall) - reserve)
                         if agent_timeout_sec < CRAFTAX_MIN_ACTOR_SECONDS:
+                            wall_s = time.monotonic() - t0
+                            est = self._record_compute_cost(wall_s)
                             return SandboxExecutionResult(
-                                SandboxStatus.TIMED_OUT, None, None, None, time.monotonic() - t0,
+                                SandboxStatus.TIMED_OUT, None, None, None, wall_s,
+                                compute_cost_micros=usd_to_micros(est), compute_cost_usd=est,
                                 diagnostics=("Remaining wall time is reserved for sealed verification",),
-                                metadata={"wall_reserve_exhausted": True},
+                                metadata={
+                                    "wall_reserve_exhausted": True,
+                                    "sandbox_provider": self.placement.describe(self.provider),
+                                },
                             )
                     actor_deadline = int(time.time()) + agent_timeout_sec
                     warning_seconds = (
@@ -1338,11 +1383,7 @@ class PooledContainerSandbox(SandboxBackend):
                     dispatch.close()
 
         wall_s = time.monotonic() - t0
-        est = self._compute_cost_usd(wall_s)
-        with self._lock:
-            self._sandbox_seconds += wall_s
-            if est is not None:
-                self._estimated_compute_usd = round((self._estimated_compute_usd or 0.0) + est, 6)
+        est = self._record_compute_cost(wall_s)
 
         in_tok, cache_tok, out_tok = parse_codex_jsonl_tokens(
             local_agent_dir / "codex.txt", local_agent_dir / "sessions"
@@ -1515,7 +1556,7 @@ class PooledContainerSandbox(SandboxBackend):
         sb_desc = self.placement.describe(self.provider)
         if self.sandboxes_created == 0:
             return SandboxUsage(provider=sb_desc, sandboxes=0, billing_source="unmeasured")
-        compute_usd = self._estimated_compute_usd
+        compute_usd = None if self._compute_cost_unmeasured else self._estimated_compute_usd
         bill_src = "exact" if (self.provider == "docker" and compute_usd == 0.0) else (
             "estimated" if compute_usd is not None else "unmeasured"
         )

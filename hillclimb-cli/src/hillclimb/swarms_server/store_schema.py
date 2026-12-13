@@ -8,6 +8,7 @@ from typing import Any
 
 __all__ = [
     "SCHEMA_SQL",
+    "TERMINAL_SANDBOX_STATES",
     "decode_event",
     "decode_experiment",
     "decode_message",
@@ -17,6 +18,8 @@ __all__ = [
     "dumps_json",
     "parse_cursor",
 ]
+
+TERMINAL_SANDBOX_STATES = ("destroyed", "retained", "stopped", "terminated", "failed")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -142,6 +145,17 @@ CREATE TABLE IF NOT EXISTS run_messages (
     UNIQUE(run_id, sequence)
 );
 CREATE INDEX IF NOT EXISTS idx_run_messages_run_seq ON run_messages(run_id, sequence);
+
+-- MigrationClass: Expand
+CREATE TABLE IF NOT EXISTS run_research_message_outbox (
+    message_id TEXT PRIMARY KEY REFERENCES run_messages(message_id) ON DELETE CASCADE
+);
+
+-- MigrationClass: Expand
+CREATE TABLE IF NOT EXISTS run_temper_firing_projections (
+    firing_id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE
+);
 
 CREATE TABLE IF NOT EXISTS run_outputs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

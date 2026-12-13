@@ -164,6 +164,7 @@ def _run_benchmark_rpc(staged_src: Path, output_dir: Path) -> int:
         rt_sha, vs_sha = _verify_staged_module_paths(staged_src)
 
         import hillclimb.autoresearch.runtime as rt_mod
+        from hillclimb.autoresearch.eval_result_record import optional_count
         from hillclimb.autoresearch.request import OptimizationRequest
         from hillclimb.autoresearch.target import (
             AutoresearchTarget,
@@ -247,9 +248,11 @@ def _run_benchmark_rpc(staged_src: Path, output_dir: Path) -> int:
                     passed=bool(ev["passed"]),
                     wall_seconds=float(ev["wall_seconds"]),
                     candidate_map=dict(candidate),
-                    input_tokens=int(ev["input_tokens"]),
-                    output_tokens=int(ev["output_tokens"]),
-                    llm_cost_usd=ev["llm_cost_usd"],
+                    input_tokens=optional_count(ev.get("input_tokens")),
+                    cached_tokens=optional_count(ev.get("cached_tokens")),
+                    output_tokens=optional_count(ev.get("output_tokens")),
+                    llm_cost_micros=optional_count(ev.get("llm_cost_micros")),
+                    llm_cost_usd=ev.get("llm_cost_usd"),
                     compute_cost_usd=ev["compute_cost_usd"],
                     artifact_code=next(iter(candidate.values()), None),
                     artifact_sha256=ev["artifact_sha256"],

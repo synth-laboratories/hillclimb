@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import re
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -14,18 +17,25 @@ from decimal import Decimal, InvalidOperation
 from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
-from ..autoresearch.temper_checkpoint import load_checkpoint
 from .. import launcher as _launcher
 from .. import request as _req
 from ..autoresearch import slot_wait as _slot_wait
 from ..autoresearch.plan_runner import build_plan_target_adapter, run_plan_autoresearch
 from ..autoresearch.pricing import DEFAULT_AUTORESEARCH_MODEL, validate_allowed_model
 from ..autoresearch.request import OptimizationRequest
+from ..autoresearch.role_roster import RoleModelRoster
 from ..autoresearch.runtime import run_autoresearch
 from ..autoresearch.sandboxes.base import SandboxCleanupError
 from ..autoresearch.specialty_log import specialty_run_log_for
 from ..autoresearch.target import HarborTargetAdapter, build_target_adapter
+from ..autoresearch.temper_checkpoint import (
+    AttemptState,
+    TemperCheckpointError,
+    attempt_states,
+    load_checkpoint,
+)
 from ..evaluation_progress import EvaluationProgress
 from ..objective_measurements import OBJECTIVE_MEASURED, ObjectiveMeasurement
 from ..removed_knobs import (
@@ -39,14 +49,13 @@ from ..sdk.campaign import Campaign
 from ..sdk.receipt import RunReceipt
 from .ar_event_projector import (
     _SLOT_PROGRESS_FIELDS,
-    _close_remaining_slot_sandboxes,
     _is_num,
     _is_seed_slot_row,
     _make_ar_event_handler,
     _sandbox_state_from_phase,
     _sleep_interruptible,
 )
-from .limit_watchdog import limit_breach
+from .limit_watchdog import _started_ms, limit_breach
 from .specialty_daemon_runner import (
     _GELO_DECISION_SCHEMA,
     _GEPA_DECISION_SCHEMA,
@@ -54,8 +63,6 @@ from .specialty_daemon_runner import (
     _MIPRO_DECISION_SCHEMA,
     _NATIVE_DECISION_SCHEMAS,
     _OHCO_DECISION_SCHEMA,
-    _NativeDaemonUnconfirmed,
-    _SpecialtyDaemonFailure,
     _cancelled_specialty_receipt,
     _daemon_supports_gateway_wall_policy,
     _gelo_paired_evidence,
@@ -66,9 +73,11 @@ from .specialty_daemon_runner import (
     _mapo_validation_measurements,
     _mipro_decision_evidence,
     _mipro_full_validation,
+    _NativeDaemonUnconfirmed,
     _ohco_decision_evidence,
     _ohco_validation_measurements,
     _run_daemon_specialty_loop,
+    _SpecialtyDaemonFailure,
     _stop_daemon_pid,
     _sync_daemon_trials,
     _write_specialty_artifacts,
@@ -86,7 +95,7 @@ __all__ = [
     "LiveRun",
     "SwarmsServerConfig",
     "execute_run_worker",
-    "parse_last_event_seq",
+    "EventStreamCursor",
     "parse_optimizer_type",
     "parse_positive_usd",
     "resolve_plan",
@@ -102,7 +111,6 @@ __all__ = [
     "_NativeDaemonUnconfirmed",
     "_SpecialtyDaemonFailure",
     "_cancelled_specialty_receipt",
-    "_close_remaining_slot_sandboxes",
     "_daemon_supports_gateway_wall_policy",
     "_execute_specialty_plan",
     "_finalize_failure",
@@ -134,13 +142,20 @@ _ALLOWED_TOPOLOGIES = frozenset(
 _VALID_OPT_TYPES = frozenset({_launcher.OptimizerType.SPECIALTY.value, _launcher.OptimizerType.AUTORESEARCH.value})
 
 
+def default_state_dir() -> Path:
+    """Return ``$HILLCLIMB_HOME/swarms-server`` (default ``~/.hillclimb/swarms-server``)."""
+    configured = os.environ.get("HILLCLIMB_HOME", "").strip()
+    home = Path(configured).expanduser() if configured else Path.home() / ".hillclimb"
+    return home / "swarms-server"
+
+
 @dataclass(frozen=True, slots=True)
 class SwarmsServerConfig:
     """Configuration for the local Swarms endpoint-swap HTTP server."""
 
     host: str = "127.0.0.1"
     port: int = 8787
-    state_dir: Path = field(default_factory=lambda: Path.home() / ".hillclimb" / "swarms-server")
+    state_dir: Path = field(default_factory=default_state_dir)
     api_token: str | None = None
     no_auth: bool = False
     loopback: bool = False
@@ -203,13 +218,28 @@ def parse_positive_usd(raw: Any, *, field_name: str) -> float:
     return float(dec)
 
 
-def parse_last_event_seq(raw: str | None) -> int:
-    """Extract the leading integer sequence from an SSE `Last-Event-ID` header."""
-    if raw is None or not raw.strip():
-        return 0
-    head = raw.strip().split(".", 1)[0]
-    return int(head) if head.isdigit() else 0
+@dataclass(frozen=True, slots=True)
+class EventStreamCursor:
+    """Position in a run's event stream and its closeout milestones."""
 
+    sequence: int = 0
+    milestone: int = 0
+
+    @classmethod
+    def parse(cls, raw: str | None) -> EventStreamCursor:
+        if raw is None or not raw.strip():
+            return cls()
+        # The optional +N is a client receipt count, independent of the wire milestone.
+        match = re.fullmatch(r"([0-9]{1,19})(?:\.([0-9]{1,9}))?(?:\+[0-9]{1,9})?", raw.strip())
+        if match is None:
+            raise ValueError("Last-Event-ID must identify a run event or milestone")
+        sequence = int(match[1])
+        if sequence > 2**63 - 1:
+            raise ValueError("Last-Event-ID exceeds the event sequence range")
+        milestone = int(match[2]) if match[2] is not None else 0
+        if milestone > 3 or (sequence == 0 and milestone):
+            raise ValueError("Last-Event-ID exceeds the closeout milestone range")
+        return cls(sequence, milestone)
 
 def parse_optimizer_type(raw: Any, *, field_name: str = "optimizer_type") -> str | None:
     """Validate an optional `optimizer_type` (`specialty` | `autoresearch`)."""
@@ -349,6 +379,7 @@ def _finalize_success(
     *,
     store: SwarmsStore,
     run_id: str,
+    owner_id: str,
     sandbox_id: str,
     run_dir: Path,
     result: Any,
@@ -431,7 +462,12 @@ def _finalize_success(
     if raw_out is None and saw_mu_tokens:
         raw_out = mu_out
     current = store.get_run(run_id) or {}
-    accounting_final = final_summary.get("spend_reason_code") != _slot_wait.ABANDONED_SPEND_REASON
+    accounting_final = (
+        final_summary.get("spend_state") != "unavailable"
+        and final_summary.get("spend_reason_code") != _slot_wait.ABANDONED_SPEND_REASON
+    )
+    if not accounting_final and spent_usd is None:
+        spent_usd = final_summary.get("priced_spend_lower_bound_usd")
     if not accounting_final and current.get("spent_usd") is not None:
         last_known_spend = float(current["spent_usd"])
         spent_usd = last_known_spend if spent_usd is None else max(last_known_spend, float(spent_usd))
@@ -457,19 +493,18 @@ def _finalize_success(
         metadata=cur_meta, control=control, execution_closed=True, accounting_final=accounting_final,
         cleanup_complete=cleanup_confirmed, result_available=True, closed_at=now,
     )
-    if cleanup_confirmed:
-        _close_remaining_slot_sandboxes(store, run_id, exclude_sandbox_id=sandbox_id, closed_at=now)
     store.stage_closeout(
-        run_id, fields=fields, sandbox_id=sandbox_id, outputs=outputs,
+        run_id, owner_id=owner_id, fields=fields, sandbox_id=sandbox_id, outputs=outputs,
         event_extra={"status": final_state, "steps": int(result.steps)},
     )
-    return store.publish_closeout(run_id)
+    return store.publish_closeout(run_id, owner_id=owner_id)
 
 
 def _finalize_failure(
     *,
     store: SwarmsStore,
     run_id: str,
+    owner_id: str,
     sandbox_id: str,
     detail: str,
     cleanup_confirmed: bool = True,
@@ -489,13 +524,11 @@ def _finalize_failure(
         spent_micros = daemon_status.get("spent_micros")
         if type(spent_micros) is int and spent_micros >= 0:
             fields["spent_usd"] = spent_micros / 1_000_000
-    if cleanup_confirmed:
-        _close_remaining_slot_sandboxes(store, run_id, exclude_sandbox_id=sandbox_id, closed_at=now)
     store.stage_closeout(
-        run_id, sandbox_id=sandbox_id, outputs=[], event_extra={"detail": detail},
+        run_id, owner_id=owner_id, sandbox_id=sandbox_id, outputs=[], event_extra={"detail": detail},
         fields=fields,
     )
-    return store.publish_closeout(run_id)
+    return store.publish_closeout(run_id, owner_id=owner_id)
 
 
 def execute_run_worker(
@@ -506,6 +539,7 @@ def execute_run_worker(
     notify: Callable[[str], None],
     on_done: Callable[[str], None],
     run_id: str,
+    owner_id: str,
     sandbox_id: str,
     live: LiveRun,
     is_loopback: bool,
@@ -517,69 +551,53 @@ def execute_run_worker(
     """Execute one run in a background worker thread and persist all events & outputs."""
     cleanup_ok = True
     closeout = None
+    run_log = None
+    run_dir = config.state_dir / "runs" / run_id
+    active_plan: _req.ResolvedRunPlan | None = None
     try:
-        if (rec := store.get_run(run_id)) is None:
-            return
-        run_dir = config.state_dir / "runs" / run_id
+        with live.dispatch_lock:
+            if (
+                (rec := store.get_run(run_id)) is None or rec["execution_closed"]
+                or store.execution_owner(run_id) != owner_id
+            ):
+                return
+            startup_elapsed = 0.0
+            started_monotonic = time.monotonic()
+            started_ms = _started_ms(rec)
+            if rec["started_at"] is not None and started_ms is None:
+                raise TemperCheckpointError("temper_clock_invalid", "Run has an invalid persisted start time")
+            if started_ms is not None:
+                startup_elapsed = max(0.0, (utc_now_ms() - started_ms) / 1000)
+            if live.native_campaign is None:
+                started_at = rec["started_at"] or utc_now_rfc3339()
+                state = rec["state"] if live.pause_event.is_set() or live.stop_event.is_set() else "running"
+                store.update_run(run_id, only_open=True, state=state, started_at=started_at)
         run_dir.mkdir(parents=True, exist_ok=True)
         run_log = specialty_run_log_for(
             run_dir, optimizer_type=(rec.get("metadata") or {}).get("optimizer_type"), algorithm=rec.get("algorithm")
         )
-        with live.dispatch_lock:
-            started_wall = time.time()
-            started_monotonic = time.monotonic()
-            if live.native_campaign is None:
-                if not live.pause_event.is_set():
-                    store.update_run(run_id, only_open=True, state="running", started_at=utc_now_rfc3339())
-                else:
-                    store.update_run(run_id, only_open=True, started_at=utc_now_rfc3339())
-        if live.native_campaign is None:
+        if live.native_campaign is None and not live.resume_checkpoint:
             store.upsert_task(run_id, "seed", "running")
         notify(run_id)
         cfg = rec["config"]
 
-        def _merge_metadata(patch: Mapping[str, Any]) -> dict[str, Any] | None:
-            cur_rec = store.get_run(run_id)
-            if cur_rec is None:
-                return None
-            merged = dict(cur_rec.get("metadata") or {})
-            merged.update(patch)
-            return merged
-
-        step_lock = threading.Lock()
+        if live.resume_checkpoint:
+            store.repair_ar_step_projection(run_id)
         event_handler_lock = threading.Lock()
-        step_counts = {"total": 0, "settled": 0}
 
-        def _record_step_progress(kind_raw: str, ev: Mapping[str, object]) -> None:
-            with step_lock:
-                if kind_raw == "started":
-                    planned = ev.get("actors_planned")
-                    if not isinstance(planned, int) or isinstance(planned, bool) or planned <= 0:
-                        planned = ev.get("total_steps")
-                    if isinstance(planned, int) and not isinstance(planned, bool) and planned > 0:
-                        step_counts["total"] = planned
-                    step_counts["settled"] = 0
-                else:
-                    step_counts["settled"] += 1
-                patch: dict[str, Any] = {"steps_settled": step_counts["settled"]}
-                if step_counts["total"] > 0:
-                    patch["steps_total"] = step_counts["total"]
-                merged_steps = _merge_metadata(patch)
-                if merged_steps is not None:
-                    store.update_run(run_id, metadata=merged_steps)
-
-        def _with_steps(handler: Callable[[Mapping[str, object]], None]) -> Callable[[Mapping[str, object]], None]:
+        def _ordered_event_handler(
+            handler: Callable[[Mapping[str, object]], None],
+        ) -> Callable[[Mapping[str, object]], None]:
             def _handle(ev: Mapping[str, object]) -> None:
                 with event_handler_lock:
-                    if (kind := str(ev.get("kind") or "")) in {"started", "settled"}:
-                        _record_step_progress(kind, ev)
-                        if kind == "started" and isinstance(ev.get("spent_micros"), int):
-                            store.update_run(run_id, spent_usd=int(ev["spent_micros"]) / 1_000_000.0)
+                    source_seq = ev.get("temper_source_seq")
+                    if type(source_seq) is int and store.has_temper_event(run_id, source_seq):
+                        return
                     handler(ev)
             return _handle
 
         v2_body = strip_stored_rounds(cfg.get("run_request_v2"))
-        active_plan: _req.ResolvedRunPlan | None = (
+        active_plan = (
             resolved_plan if resolved_plan is not None else (
                 _req.plan_run(_req.run_request_from_mapping(v2_body)) if isinstance(v2_body, Mapping) else (
                     _legacy_specialty_plan(rec, cfg, config.state_dir, is_loopback)
@@ -627,14 +645,16 @@ def execute_run_worker(
                         status=str(getattr(result, "status", "completed")), champion_score=getattr(result, "best_score", None),
                     )
             else:
-                on_v2_ev = _with_steps(_make_ar_event_handler(
+                on_v2_ev = _ordered_event_handler(_make_ar_event_handler(
                     store=store, emit_event=emit_event, run_id=run_id, live=live, step_delay=step_delay, run_dir=run_dir,
                 ))
                 with live.dispatch_lock:
                     live.dispatch_guarded = True
                 adapter = build_plan_target_adapter(active_plan)
                 if isinstance(adapter, HarborTargetAdapter):
-                    adapter.bind_run_id(run_id, record_docker_lease=partial(store.record_docker_lease, run_id))
+                    adapter.bind_run_id(
+                        run_id, record_docker_lease=partial(store.record_docker_lease, run_id, owner_id=owner_id),
+                    )
 
                 def _wall_reached() -> bool:
                     current = store.get_run(run_id)
@@ -644,7 +664,10 @@ def execute_run_worker(
                     current = store.get_run(run_id)
                     if current is None or current["execution_closed"]:
                         return 0.0
-                    elapsed = max(time.monotonic() - started_monotonic, time.time() - started_wall)
+                    elapsed = startup_elapsed + time.monotonic() - started_monotonic
+                    current_started = _started_ms(current)
+                    if current_started is not None:
+                        elapsed = max(elapsed, (utc_now_ms() - current_started) / 1000)
                     return float(current["wall_time_seconds"] or active_plan.wall_time_seconds_max) - elapsed
 
                 try:
@@ -658,6 +681,12 @@ def execute_run_worker(
                         pause_event=live.pause_event, run_log=run_log, limit_stop=lambda: live.limit_stop_reason,
                         admit_dispatch=lambda should_stop: live.admit_dispatch(should_stop, limit_reached=_wall_reached),
                         remaining_wall_seconds=_remaining_wall_seconds, resume=resume,
+                        project_id=UUID(cfg["project_id"]) if cfg.get("project_id") else None,
+                        operator_roster=(
+                            RoleModelRoster.from_mapping(cfg["operator_roster"])
+                            if cfg.get("operator_roster") is not None else None
+                        ),
+                        operator_roster_pinned="operator_roster" in cfg,
                     )
                 except BaseException:
                     if isinstance(adapter, HarborTargetAdapter):
@@ -681,11 +710,13 @@ def execute_run_worker(
             )
             adapter = build_target_adapter(request=req, seed_map={"policy": f"goal: {rec['goal_message'][:240]}"})
             if isinstance(adapter, HarborTargetAdapter):
-                adapter.bind_run_id(run_id, record_docker_lease=partial(store.record_docker_lease, run_id))
+                adapter.bind_run_id(
+                    run_id, record_docker_lease=partial(store.record_docker_lease, run_id, owner_id=owner_id),
+                )
             try:
                 spec = adapter.describe_program()
                 store.update_run(run_id, config={**dict(cfg), "levers": list(spec.levers), "sensors": list(spec.sensors)})
-                on_ar_event = _with_steps(_make_ar_event_handler(
+                on_ar_event = _ordered_event_handler(_make_ar_event_handler(
                     store=store, emit_event=emit_event, run_id=run_id, live=live, step_delay=step_delay, track_steps=True,
                 ))
                 result = run_autoresearch(
@@ -709,17 +740,28 @@ def execute_run_worker(
         ):
             record_worker_wall_expiry(run_id)
         closeout = _finalize_success(
-            store=store, run_id=run_id, sandbox_id=sandbox_id, run_dir=run_dir, result=result,
+            store=store, run_id=run_id, owner_id=owner_id, sandbox_id=sandbox_id, run_dir=run_dir, result=result,
             cancelled=live.stop_event.is_set(), cleanup_confirmed=cleanup_ok, limit_stop_reason=live.limit_stop_reason,
         )
-    except _NativeDaemonUnconfirmed as exc:
+    except (_NativeDaemonUnconfirmed, TemperCheckpointError) as exc:
         if run_log is not None:
             run_log.failure(exc, stage="recovery")
-        if store.mark_execution_in_doubt(run_id, str(exc)):
+        if store.mark_execution_in_doubt(run_id, str(exc), owner_id=owner_id):
             notify(run_id)
     except Exception as exc:  # noqa: BLE001
         if run_log is not None:
             run_log.failure(exc, stage="run")
+        if not is_loopback and active_plan is not None and active_plan.engine_family == "autoresearch":
+            try:
+                unresolved = AttemptState.ISSUED in attempt_states(run_dir).values()
+            except (OSError, ValueError, sqlite3.Error):
+                unresolved = True
+            if unresolved:
+                if store.mark_execution_in_doubt(
+                    run_id, f"Unsettled Temper attempt after {type(exc).__name__}: {exc}", owner_id=owner_id,
+                ):
+                    notify(run_id)
+                return
         daemon_status = exc.status if isinstance(exc, _SpecialtyDaemonFailure) else None
         if daemon_status is not None and daemon_status.get("remote_wall_unconfirmed") is True:
             spend = daemon_status.get("spent_micros")
@@ -727,11 +769,11 @@ def execute_run_worker(
                 store.update_run(run_id, only_open=True, spent_usd=spend / 1_000_000)
             if record_worker_wall_expiry is not None:
                 record_worker_wall_expiry(run_id)
-            if store.mark_execution_in_doubt(run_id, str(exc)):
+            if store.mark_execution_in_doubt(run_id, str(exc), owner_id=owner_id):
                 notify(run_id)
         else:
             closeout = _finalize_failure(
-                store=store, run_id=run_id, sandbox_id=sandbox_id,
+                store=store, run_id=run_id, owner_id=owner_id, sandbox_id=sandbox_id,
                 detail=f"{'HillclimbError' if isinstance(exc, _SpecialtyDaemonFailure) else type(exc).__name__}: {exc}",
                 cleanup_confirmed=cleanup_ok and not isinstance(exc, SandboxCleanupError),
                 daemon_status=daemon_status,

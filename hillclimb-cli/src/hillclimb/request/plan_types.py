@@ -139,6 +139,11 @@ class ResolvedRunPlan:
     request: RunRequest
     # Proposer/executor/verifier routes (SYN-6472). Digest-covered only when the request pins one.
     model_routes: RunModelRoutes
+    # Canonical AR semantics version stamp (`ar-v1`, `ar-v2-lane-anchored`) for autoresearch runs.
+    ar_semantics_version: Optional[str] = None
+    # Typed per-request GEPA proposer guidance and its canonical SHA-256 digest (omitted when None).
+    proposer_guidance: Optional[object] = None
+    proposer_guidance_sha256: Optional[str] = None
 
     def to_body_dict(self) -> dict[str, object]:
         body: dict[str, object] = {
@@ -232,6 +237,15 @@ class ResolvedRunPlan:
         }
         if self.model_routes.is_request_pinned:
             body["model_routes"] = self.model_routes.to_dict()
+        if self.ar_semantics_version is not None:
+            body["ar_semantics_version"] = self.ar_semantics_version
+        if self.proposer_guidance is not None:
+            from ..proposer_guidance import normalize_proposer_guidance
+
+            pg_spec = normalize_proposer_guidance(self.proposer_guidance)
+            if pg_spec is not None:
+                body["proposer_guidance"] = pg_spec.to_dict()
+                body["proposer_guidance_sha256"] = self.proposer_guidance_sha256 or pg_spec.sha256()
         return body
 
     def model_routes_dict(self) -> dict[str, object]:
@@ -284,5 +298,10 @@ def merge_run_requests(base: RunRequest, override: RunRequest) -> RunRequest:
         affordances=merged_aff,  # type: ignore[arg-type]
         communication=_merge_dataclass(base.communication, override.communication),  # type: ignore[arg-type]
         execution_override=_merge_dataclass(base.execution_override, override.execution_override),  # type: ignore[arg-type]
+        proposer_guidance=(
+            override.proposer_guidance
+            if override.proposer_guidance is not None
+            else base.proposer_guidance
+        ),
         source_path=override.source_path or base.source_path,
     )

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import os
 import sqlite3
 import threading
 import time
@@ -16,10 +15,13 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from ..ar_phase import ARPhase
-from ..removed_knobs import WALL_STOP_REASON, derived_step_bound
+from ..removed_knobs import WALL_STOP_REASON
+from ..sdk.heldout import HeldoutStatus, evaluate_heldout_splits, format_heldout_unavailable_log
 from .daemon_bridge import AutoresearchDaemonBridge
-from .ledger import append_jsonl_record, record_run_summary
-from .proposers import ProposerFn, default_loopback_proposer, normalize_proposal, policy_sha
+from .ledger import append_jsonl_record, record_run_summary, sandbox_usage_count, sandbox_usage_unmeasured
+from .plan_result import SPEND_UNKNOWN_REASON
+from .plan_seed import sandbox_spend_unknown_for_result
+from .proposers import ProposerFn, default_loopback_proposer, no_candidate_reason, policy_sha
 from .provenance import (
     append_actor_research_entries,
     build_autoresearch_summary_doc,
@@ -28,10 +30,17 @@ from .provenance import (
     record_slot_model_usage,
     resolve_run_accounting,
     restore_checkpoint_state,
+    sandbox_provider_uses_sandbox,
 )
 from .request import OptimizationRequest
 from .research_log import ResearchLogTree
-from .scaler import compute_adaptive_plan
+from .runtime_setup import (
+    add_optional_usd,
+    evaluate_legacy_slot,
+    prepare_run_directory,
+    resolve_legacy_topology,
+    settle_legacy_slot_llm_cost,
+)
 from .specialty_log import NullRunLog, SpecialtyRunLog
 from .target import (
     AutoresearchTarget,
@@ -45,7 +54,6 @@ from .target import (
 from .topologies import (
     AgentOutcome,
     AgentSlot,
-    TopologyConfig,
     TopologyState,
     get_topology,
 )
@@ -94,7 +102,6 @@ def run_autoresearch(
     use_native_daemon: bool = False,
 ) -> Any:
     """Run unified `AR-SINGLE` or `AR-SWARM` over any `AutoresearchTarget` and return `OptimizationResult`."""
-    from ..config_toml import WriteMaskViolation
     from ..sdk import OptimizationResult
 
     request.validate()
@@ -126,64 +133,17 @@ def run_autoresearch(
                 "refusing to run steps with proposer=None"
             )
     resolved_run_id = run_id or f"ar-{request.mode}-{uuid4().hex[:12]}"
-    resolved_out = (
-        Path(output_dir).expanduser().resolve()
-        if output_dir is not None
-        else (
-            request.output_dir.resolve()
-            if request.output_dir is not None
-            else (
-                Path(os.environ.get("HILLCLIMB_HOME", Path.home() / ".hillclimb")).expanduser()
-                / "runs"
-                / resolved_run_id
-            ).resolve()
-        )
-    )
-    resolved_out.mkdir(parents=True, exist_ok=True)
+    resolved_out = prepare_run_directory(request, output_dir, resolved_run_id)
     work_root = resolved_out / "work"
     work_root.mkdir(parents=True, exist_ok=True)
     events_jsonl = resolved_out / "events.jsonl"
 
-    topology = get_topology(request.topology)
+    topology = get_topology(request.topology).configured(request.topology_options)
     topo_prov = topology.provenance()
-    wave_bound = request.steps or derived_step_bound(request.max_wall_seconds)
-    if request.auto_scale:
-        plan = compute_adaptive_plan(
-            topology=topology.name,
-            max_wall_seconds=request.max_wall_seconds,
-            max_cost_usd=request.max_cost_usd,
-            sandbox_provider=request.sandbox_provider,
-            explicit_workers=request.workers,
-            explicit_steps=wave_bound,
-            explicit_timeout_sec=request.agent_timeout_sec,
-            explicit_models=request.models,
-            stop_on_root_verified=request.stop_on_root_verified,
-        )
-        eff_workers, eff_steps, eff_timeout, eff_models = (
-            plan.workers,
-            plan.steps,
-            plan.agent_timeout_sec,
-            plan.models,
-        )
-    else:
-        eff_workers, eff_steps, eff_timeout, eff_models = (
-            request.workers,
-            wave_bound,
-            request.agent_timeout_sec,
-            request.models,
-        )
-
-    topo_cfg = TopologyConfig(
-        models=eff_models,
-        effort=request.effort,
-        workers=1 if topology.name == "single" else max(1, eff_workers),
-        steps=max(1, eff_steps),
-        agent_timeout_sec=eff_timeout,
-        max_cost_usd=request.max_cost_usd,
-        options=request.topology_options,
-    )
+    topo_cfg = resolve_legacy_topology(request, topology)
     total_steps = topology.total_steps(topo_cfg)
     req_doc = request.to_dict()
+    req_doc["ar_semantics_version"] = topo_prov.ar_semantics_version
     req_doc["swarm"]["provenance"] = topo_prov.to_dict()
     (resolved_out / "request.json").write_text(json.dumps(req_doc, indent=2) + "\n", encoding="utf-8")
 
@@ -193,6 +153,21 @@ def run_autoresearch(
     planned_agents = topology.planned_total_agents(topo_cfg)
     eff_stop_event = stop_event if stop_event is not None else threading.Event()
     eff_pause_event = pause_event if pause_event is not None else threading.Event()
+    effective_sandbox_provider = (
+        "loopback"
+        if request.loopback
+        else (target.sandbox_provider if isinstance(target, HarborTargetAdapter) else request.sandbox_provider)
+    )
+    if request.loopback or isinstance(
+        target, (CallbackTargetAdapter, WorkspaceTargetAdapter, ContainerTargetAdapter)
+    ):
+        uses_sandbox = False
+    elif isinstance(target, HarborTargetAdapter):
+        uses_sandbox = sandbox_provider_uses_sandbox(target.sandbox_provider, loopback=target.loopback)
+    else:
+        uses_sandbox = sandbox_provider_uses_sandbox(
+            request.sandbox_provider, loopback=request.loopback, target_kind=request.target_kind
+        )
     bridge: Optional[AutoresearchDaemonBridge] = None
     if enable_daemon_bridge:
         bridge = AutoresearchDaemonBridge(
@@ -200,6 +175,7 @@ def run_autoresearch(
             topology=topology.name, topology_spec=topo_prov.spec_id, total_steps=total_steps,
             actors_planned=planned_agents, max_cost_usd=request.max_cost_usd,
             socket_path=daemon_socket_path, stop_event=eff_stop_event, pause_event=eff_pause_event,
+            sandbox_provider=effective_sandbox_provider, uses_sandbox=uses_sandbox,
         )
         bridge.start()
         if on_bridge_ready is not None:
@@ -221,6 +197,7 @@ def run_autoresearch(
                     "run_id": resolved_run_id,
                     "algorithm_id": request.canonical_algorithm_id,
                     "topology": topo_prov.spec_id,
+                    "ar_semantics_version": topo_prov.ar_semantics_version,
                     "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     **dict(payload),
                 }
@@ -265,22 +242,28 @@ def run_autoresearch(
     # Evaluate baseline seed candidate once unless resuming from checkpoint_state.
     rem_wall = max(0.0, deadline - time.monotonic())
     seed_timeout = (
-        min(eff_timeout, max(5, int(rem_wall)))
+        min(topo_cfg.agent_timeout_sec, max(5, int(rem_wall)))
         if request.max_wall_seconds is not None and request.max_wall_seconds > 0
-        else eff_timeout
+        else topo_cfg.agent_timeout_sec
     )
     seed_slot = AgentSlot(
-        tag="seed", role="seed", model=eff_models[0], effort=request.effort,
+        tag="seed", role="seed", model=topo_cfg.models[0], effort=request.effort,
         timeout_sec=seed_timeout, cost_budget_usd=request.max_cost_usd,
         seed_policy_code=next(iter(seed_map.values()), None),
     )
     seed_eval_ok = False
+    spend_unknown = False  # a metered slot's charge is unknown: the total is never a known amount
+    sandbox_spend_unknown = False
     if checkpoint_state is not None:
         (
             seed_score, observed_verification_seconds, attempt_counter, baseline_invalid,
             champion_map, champion_id, champion_score, val_scores, llm_spend_total,
             compute_spend_total, total_tokens, actors_done, metric_calls, start_step,
+            spend_unknown, sandbox_spend_unknown,
         ) = restore_checkpoint_state(checkpoint_state, seed_map=seed_map, seed_policy_id=seed_policy_id)
+        if sandbox_spend_unknown:
+            compute_spend_total = None
+            spend_unknown = True
         seed_eval_ok = seed_score is not None and not baseline_invalid
         in_doubt_count, timed_out_count = 0, 0
         last_improve_ts = time.monotonic()
@@ -311,6 +294,12 @@ def run_autoresearch(
         val_scores = {seed_policy_id: seed_score} if seed_score is not None else {}
         llm_spend_total = seed_eval.llm_cost_usd
         compute_spend_total = seed_eval.compute_cost_usd
+        if sandbox_spend_unknown_for_result(
+            seed_eval, uses_sandbox=uses_sandbox, is_loopback=request.loopback
+        ):
+            sandbox_spend_unknown = True
+            spend_unknown = True
+            compute_spend_total = None
         total_tokens = (seed_eval.input_tokens or 0) + (seed_eval.output_tokens or 0)
         actors_done, metric_calls = 0, 1
         in_doubt_count = 1 if seed_eval.in_doubt else 0
@@ -320,6 +309,7 @@ def run_autoresearch(
             bridge.update_state(
                 phase="running", rollouts_completed=metric_calls, total_tokens=total_tokens,
                 in_doubt_count=in_doubt_count, llm_spend_usd=llm_spend_total, compute_spend_usd=compute_spend_total,
+                spend_unknown=spend_unknown, sandbox_spend_unknown=sandbox_spend_unknown,
                 seed_score=seed_score, champion_score=champion_score, champion_policy_id=champion_id, persist=False,
             )
             bridge.record_candidate(
@@ -329,7 +319,7 @@ def run_autoresearch(
 
     topo_state = TopologyState(
         config=topo_cfg,
-        champion_score=(champion_score * 100.0 if champion_score is not None and champion_score <= 1.0 else (champion_score or 0.0)),
+        champion_score=float(champion_score) if champion_score is not None else 0.0,
         champion_code=next(iter(champion_map.values()), None),
         champion_tag="seed" if champion_id == seed_policy_id else "resumed",
     )
@@ -347,7 +337,7 @@ def run_autoresearch(
     model_usage: dict[str, dict[str, Any]] = {}
 
     def _spent_micros() -> Optional[int]:
-        if llm_spend_total is None and compute_spend_total is None and not request.loopback:
+        if spend_unknown or (llm_spend_total is None and compute_spend_total is None and not request.loopback):
             return None
         return int(round(((llm_spend_total or 0.0) + (compute_spend_total or 0.0)) * 1_000_000))
 
@@ -370,43 +360,12 @@ def run_autoresearch(
         },
     )
 
-    def _add_opt_float(current: Optional[float], delta: Optional[float]) -> Optional[float]:
-        if delta is None:
-            return current
-        return round((current or 0.0) + float(delta), 6)
-
     def _run_slot(slot: AgentSlot, step: int) -> tuple[AgentSlot, dict[str, str], TargetEvalResult]:
-        base = dict(champion_map)
-        if slot.seed_policy_code and base:
-            first_key = next(iter(base))
-            base[first_key] = slot.seed_policy_code
-        if effective_proposer is not None:
-            candidate = normalize_proposal(effective_proposer(slot, base, topo_state, step), base)
-        else:
-            candidate = base
-        if write_mask is not None:
-            changed = {k: v for k, v in candidate.items() if base.get(k) != v}
-            if changed:
-                try:
-                    write_mask.validate_patch(changed)
-                except WriteMaskViolation as exc:
-                    return (
-                        slot,
-                        candidate,
-                        TargetEvalResult(
-                            status=TargetEvalStatus.REJECTED,
-                            score=None,
-                            raw_score=None,
-                            passed=False,
-                            wall_seconds=0.0,
-                            candidate_map=dict(candidate),
-                            artifact_sha256=policy_sha(candidate),
-                            diagnostics=(f"write_mask refused {slot.tag}: {exc}",),
-                            metadata={"write_mask_refused": True},
-                        ),
-                    )
-        res = target.evaluate_slot(slot, candidate, work_dir=work_root / slot.tag, step=step, **evaluation_limits)
-        return slot, candidate, res
+        return evaluate_legacy_slot(
+            slot, step, champion_map=champion_map, effective_proposer=effective_proposer,
+            topo_state=topo_state, write_mask=write_mask, target=target, work_root=work_root,
+            evaluation_limits=evaluation_limits,
+        )
 
     search_started = False
     if baseline_invalid and fail_on_invalid_baseline:
@@ -448,6 +407,9 @@ def run_autoresearch(
             eff_max_cost == 0.0 and combined_now > 0.0
         ):
             stop_reason = "cap_usd"
+            break
+        if spend_unknown and eff_max_cost > 0.0:
+            stop_reason = SPEND_UNKNOWN_REASON
             break
         if request.max_tokens and total_tokens >= request.max_tokens:
             stop_reason = "tokens_max"
@@ -513,10 +475,19 @@ def run_autoresearch(
                 actors_done += 1
                 if res.metadata.get("write_mask_refused"):
                     write_mask_refusals += 1
-                else:
+                elif no_candidate_reason(res) is None:
                     metric_calls += 1
-                llm_spend_total = _add_opt_float(llm_spend_total, res.llm_cost_usd)
-                compute_spend_total = _add_opt_float(compute_spend_total, res.compute_cost_usd)
+                slot_llm_cost, slot_unknown = settle_legacy_slot_llm_cost(res, slot.model, is_loopback=request.loopback)
+                slot_skipped = bool(res.metadata.get("write_mask_refused")) or no_candidate_reason(res) is not None
+                if sandbox_spend_unknown_for_result(
+                    res, uses_sandbox=uses_sandbox, is_loopback=request.loopback, skipped=slot_skipped
+                ):
+                    sandbox_spend_unknown = True
+                    compute_spend_total = None
+                elif not sandbox_spend_unknown:
+                    compute_spend_total = add_optional_usd(compute_spend_total, res.compute_cost_usd)
+                spend_unknown = spend_unknown or slot_unknown or sandbox_spend_unknown
+                llm_spend_total = add_optional_usd(llm_spend_total, slot_llm_cost)
                 in_t = res.input_tokens or 0
                 ca_t = res.cached_tokens or 0
                 out_t = res.output_tokens or 0
@@ -532,7 +503,7 @@ def run_autoresearch(
                     input_tokens=in_t,
                     cached_tokens=ca_t,
                     output_tokens=out_t,
-                    llm_cost_usd=res.llm_cost_usd,
+                    llm_cost_usd=slot_llm_cost,
                     wall_seconds=res.wall_seconds,
                 )
 
@@ -572,9 +543,7 @@ def run_autoresearch(
                         champion_score = res.score
                         champion_map = dict(cand_map)
                         champion_id = cand_id
-                        topo_state.champion_score = (
-                            res.raw_score if res.raw_score is not None else res.score
-                        )
+                        topo_state.champion_score = res.score
                         topo_state.champion_code = res.artifact_code or next(iter(cand_map.values()), None)
                         topo_state.champion_tag = slot.tag
                         _emit(
@@ -613,6 +582,13 @@ def run_autoresearch(
                     step_session_best=step_session_best,
                 )
 
+                raw_sid = getattr(res, "session_id", None)
+                if raw_sid is None and isinstance(res.metadata, Mapping):
+                    raw_sid = res.metadata.get("codex_session_id")
+                raw_sjsonl = getattr(res, "session_jsonl_path", None)
+                if raw_sjsonl is None and isinstance(res.metadata, Mapping):
+                    raw_sjsonl = res.metadata.get("codex_session_jsonl_path")
+                raw_rejection = getattr(res, "rejection_reason", None)
                 outcome = AgentOutcome(
                     step=step,
                     tag=slot.tag,
@@ -620,9 +596,18 @@ def run_autoresearch(
                     model=slot.model,
                     score=res.score,
                     wall_seconds=res.wall_seconds,
-                    cost_usd=res.llm_cost_usd,
+                    cost_usd=slot_llm_cost,
                     policy_code=res.artifact_code or next(iter(cand_map.values()), None),
                     status=res.status.value,
+                    session_id=str(raw_sid) if isinstance(raw_sid, str) and raw_sid.strip() else None,
+                    session_jsonl_path=(
+                        str(raw_sjsonl) if isinstance(raw_sjsonl, str) and raw_sjsonl.strip() else None
+                    ),
+                    rejection_reason=(
+                        str(raw_rejection)
+                        if isinstance(raw_rejection, str) and raw_rejection.strip()
+                        else None
+                    ),
                 )
                 step_outcomes.append(outcome)
                 topo_state.outcomes.append(outcome)
@@ -631,6 +616,7 @@ def run_autoresearch(
                         step=step, rollouts_completed=metric_calls, actors_active=remaining_in_step,
                         actors_done=actors_done, total_tokens=total_tokens, in_doubt_count=in_doubt_count,
                         llm_spend_usd=llm_spend_total, compute_spend_usd=compute_spend_total,
+                        spend_unknown=spend_unknown, sandbox_spend_unknown=sandbox_spend_unknown,
                         champion_score=champion_score, champion_policy_id=champion_id, persist=False,
                     )
                     bridge.record_candidate(
@@ -695,6 +681,8 @@ def run_autoresearch(
                     attempt_counter=attempt_counter,
                     observed_verification_seconds=observed_verification_seconds,
                     baseline_invalid=baseline_invalid,
+                    spend_unknown=spend_unknown,
+                    sandbox_spend_unknown=sandbox_spend_unknown,
                 )
             )
         if _reached_target(champion_score):
@@ -703,12 +691,34 @@ def run_autoresearch(
 
     heldout_score: Optional[float] = None
     seed_heldout_score: Optional[float] = None
+    heldout_status: Optional[HeldoutStatus] = None
+    heldout_error: Optional[dict[str, object]] = None
     if isinstance(target, CallbackTargetAdapter) and target.heldout:
-        seed_heldout_score = target.evaluate_split(seed_map, target.heldout)
-        heldout_score = target.evaluate_split(champion_map, target.heldout)
+        heldout_eval = evaluate_heldout_splits(
+            seed_map=seed_map,
+            champion_map=champion_map,
+            heldout=target.heldout,
+            score_row=lambda cand, row: target.evaluate_split(cand, (row,)),
+        )
+        heldout_score, seed_heldout_score = heldout_eval.heldout_score, heldout_eval.seed_heldout_score
+        heldout_status, heldout_error = heldout_eval.status, heldout_eval.error
+        if heldout_error is not None:
+            status_val = heldout_status.value if heldout_status is not None else None
+            run_log.phase("heldout", format_heldout_unavailable_log(heldout_error), heldout_status=status_val, heldout_error=heldout_error)
     close_target = getattr(target, "close", None)
     if callable(close_target):
         close_target()
+    sandbox_usage_rows: list[dict[str, Any]] = []
+    get_sb_usage = getattr(target, "sandbox_usage", None)
+    if callable(get_sb_usage):
+        sb_usage_obj = get_sb_usage()
+        if sb_usage_obj is not None:
+            row = sb_usage_obj.to_dict() if hasattr(sb_usage_obj, "to_dict") else dict(sb_usage_obj)
+            sandbox_usage_rows.append(row)
+            if sandbox_usage_unmeasured(row, sandbox_usage_count(row)):
+                sandbox_spend_unknown = True
+                spend_unknown = True
+                compute_spend_total = None
 
     total_wall = time.monotonic() - t_start
     final_status, combined_spend = resolve_run_accounting(
@@ -716,8 +726,12 @@ def run_autoresearch(
         in_doubt_count=in_doubt_count,
         champion_score=champion_score,
         llm_spend_total=llm_spend_total,
-        compute_spend_total=compute_spend_total,
+        compute_spend_total=None if sandbox_spend_unknown else compute_spend_total,
+        uses_sandbox=uses_sandbox,
+        spend_unknown=spend_unknown,
     )
+    combined_spend = None if spend_unknown else combined_spend
+    final_spend_state = "unavailable" if (spend_unknown or combined_spend is None) else "final"
 
     log_path = rlog.write_markdown(
         resolved_out / "RESEARCH_LOG.md",
@@ -730,6 +744,7 @@ def run_autoresearch(
         decision_trace=decision_trace,
         runtime_file=Path(__file__).resolve(),
         schedule_file=Path(__file__).with_name("verification_schedule.py").resolve(),
+        ar_semantics_version=topo_prov.ar_semantics_version,
     )
     summary_doc = build_autoresearch_summary_doc(
         schema=AUTORESEARCH_RUN_SCHEMA,
@@ -746,7 +761,7 @@ def run_autoresearch(
         heldout_score=heldout_score,
         seed_heldout_score=seed_heldout_score,
         llm_spend_total=llm_spend_total,
-        compute_spend_total=compute_spend_total,
+        compute_spend_total=None if sandbox_spend_unknown else compute_spend_total,
         combined_spend=combined_spend,
         total_wall=total_wall,
         steps_completed=steps_completed,
@@ -764,9 +779,16 @@ def run_autoresearch(
         log_path=log_path,
         events_jsonl=events_jsonl,
         controller_provenance=ctrl_provenance,
+        uses_sandbox=uses_sandbox,
+        spend_state=final_spend_state,
+        sandbox_usage=sandbox_usage_rows,
     )
     if target_identity is not None:
         summary_doc["target_identity"] = target_identity
+    if heldout_status is not None:
+        summary_doc["heldout_status"] = heldout_status.value
+    if heldout_error is not None:
+        summary_doc["heldout_error"] = heldout_error
     (resolved_out / "summary.json").write_text(json.dumps(summary_doc, indent=2) + "\n", encoding="utf-8")
 
     if record_ledger or ledger_path is not None:
@@ -784,7 +806,10 @@ def run_autoresearch(
         bridge.update_state(
             status=final_status, phase=final_status, stop_reason=stop_reason, step=steps_completed,
             rollouts_completed=metric_calls, actors_active=0, actors_done=actors_done, total_tokens=total_tokens,
-            in_doubt_count=in_doubt_count, llm_spend_usd=llm_spend_total, compute_spend_usd=compute_spend_total,
+            in_doubt_count=in_doubt_count, llm_spend_usd=llm_spend_total,
+            compute_spend_usd=None if sandbox_spend_unknown else compute_spend_total,
+            spend_unknown=spend_unknown, sandbox_spend_unknown=sandbox_spend_unknown,
+            spend_state=final_spend_state,
             champion_score=champion_score, champion_policy_id=champion_id, heldout_score=heldout_score,
             seed_heldout_score=seed_heldout_score, active_workers=(), persist=False,
         )
@@ -807,6 +832,8 @@ def run_autoresearch(
             "val_score": champion_score,
             "spent_micros": int(round(combined_spend * 1_000_000)) if combined_spend is not None else None,
             "reason": stop_reason,
+            **({"heldout_status": heldout_status.value} if heldout_status is not None else {}),
+            **({"heldout_error": heldout_error} if heldout_error is not None else {}),
         },
     )
     if bridge is not None:
@@ -844,4 +871,6 @@ def run_autoresearch(
         write_mask_refusals=write_mask_refusals,
         run_directory=resolved_out,
         events=tuple(collected_events),
+        heldout_status=heldout_status,
+        heldout_error=heldout_error,
     )

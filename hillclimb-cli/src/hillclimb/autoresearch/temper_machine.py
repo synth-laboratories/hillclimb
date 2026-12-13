@@ -354,7 +354,8 @@ class SwarmRuntimeMachine:
                 raise InvalidTransitionError(f"cannot resume from phase={state.phase.value}")
 
         elif inp.kind is SwarmInputKind.REQUEST_STOP:
-            reason = (inp.reason or "cancelled").strip() or "cancelled"
+            incoming = (inp.reason or "cancelled").strip() or "cancelled"
+            reason = state.stop_reason if state.phase is SwarmPhase.DRAINING and state.stop_reason else incoming
             if state.active_lanes:
                 next_state = replace(
                     state,

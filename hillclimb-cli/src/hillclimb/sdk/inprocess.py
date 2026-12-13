@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -32,7 +33,10 @@ from ..launcher import (
 from ..removed_knobs import SAFETY_CAP_REASON, public_stop_reason, safety_iteration_cap
 from ._common import _normalize_eval_output, _sha256_hex
 from .campaign import OptimizationResult
+from .heldout import HeldoutEvaluation, evaluate_heldout_splits, format_heldout_unavailable_log
 from .loopback import _LoopbackCallbackTarget, optimized_step_marker
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _build_optimizer_config(
@@ -191,23 +195,22 @@ def _evaluate_heldout(
     best_map: Mapping[str, str],
     seed_was_str: bool,
     heldout: Optional[Sequence[Any]],
-) -> tuple[Optional[float], Optional[float]]:
-    if not heldout:
-        return None, None
-
+) -> HeldoutEvaluation:
     def _arg(prompts: Mapping[str, str]) -> Any:
         if seed_was_str and len(seed_map) == 1:
             return prompts[next(iter(seed_map))]
         return dict(prompts)
 
-    seed_scores: list[float] = []
-    champ_scores: list[float] = []
-    for row in heldout:
-        s_score, *_ = _normalize_eval_output(evaluate(_arg(seed_map), row))
-        c_score, *_ = _normalize_eval_output(evaluate(_arg(best_map), row))
-        seed_scores.append(s_score)
-        champ_scores.append(c_score)
-    return sum(champ_scores) / len(champ_scores), sum(seed_scores) / len(seed_scores)
+    def _score_row(prompts: Mapping[str, str], row: Any) -> float:
+        score, *_ = _normalize_eval_output(evaluate(_arg(prompts), row))
+        return score
+
+    return evaluate_heldout_splits(
+        seed_map=seed_map,
+        champion_map=best_map,
+        heldout=heldout,
+        score_row=_score_row,
+    )
 
 
 def loopback_policy_id(prompts: Mapping[str, str]) -> str:
@@ -432,13 +435,15 @@ def _run_inprocess_loopback(
         frontier = tuple(val_scores)
 
     best_map = candidates_by_id[champion_id]
-    heldout_score, seed_heldout = _evaluate_heldout(
+    heldout_eval = _evaluate_heldout(
         evaluate=evaluate,
         seed_map=seed_map,
         best_map=best_map,
         seed_was_str=seed_was_str,
         heldout=heldout,
     )
+    if heldout_eval.error is not None:
+        _LOGGER.warning("run %s: %s", run_id, format_heldout_unavailable_log(heldout_eval.error))
     best_candidate: dict[str, str] | str = (
         best_map[next(iter(seed_map))] if seed_was_str and len(seed_map) == 1 else dict(best_map)
     )
@@ -452,8 +457,8 @@ def _run_inprocess_loopback(
         seed_score=seed_score,
         best_score=val_scores[champion_id],
         val_scores=val_scores,
-        heldout_score=heldout_score,
-        seed_heldout_score=seed_heldout,
+        heldout_score=heldout_eval.heldout_score,
+        seed_heldout_score=heldout_eval.seed_heldout_score,
         spent_usd=spent_micros / 1_000_000.0,
         total_tokens=total_tokens,
         steps=steps,
@@ -466,4 +471,6 @@ def _run_inprocess_loopback(
         run_directory=run_dir,
         events=tuple(events),
         candidate_maps={cid: dict(candidates_by_id[cid]) for cid in val_scores if cid in candidates_by_id},
+        heldout_status=heldout_eval.status,
+        heldout_error=heldout_eval.error,
     )

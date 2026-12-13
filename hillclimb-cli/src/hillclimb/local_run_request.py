@@ -9,6 +9,7 @@ from typing import Any
 from . import bench
 from .launcher import local_source
 from .logs import PreflightError
+from .typed_errors import live_execution_required
 
 __all__ = ["build_local_run_request"]
 
@@ -84,7 +85,7 @@ def build_local_run_request(args: Mapping[str, Any]) -> dict[str, Any]:
 
     payload["schema_version"] = "synth.run.request.v2"
     if payload.get("execution_mode") not in (None, "live"):
-        raise ValueError(
+        raise live_execution_required(
             "Only live execution is supported. Set execution_mode='live' in the launch config."
         )
     payload["execution_mode"] = "live"

@@ -13,6 +13,8 @@ from .request import OptimizationRequest, canonical_autoresearch_algorithm
 from .runtime import run_autoresearch
 from .target import build_target_adapter
 
+from ..typed_errors import live_execution_required
+
 __all__ = [
     "AutoresearchMcpSession",
     "start_autoresearch_mcp_session",
@@ -220,7 +222,7 @@ def start_autoresearch_mcp_session(
 
     req = OptimizationRequest.from_mapping(raw, source_path=config_path)
     if req.loopback and not loopback:
-        raise ValueError("Only live execution is supported. Disable loopback in the run config.")
+        raise live_execution_required("Only live execution is supported. Disable loopback in the run config.")
     out_dir = (directory or req.output_dir or (Path.home() / ".hillclimb" / "runs" / run_id)).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     session = AutoresearchMcpSession(

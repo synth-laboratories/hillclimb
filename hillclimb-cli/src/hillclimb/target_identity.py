@@ -215,20 +215,50 @@ def _optional_digest(metadata: Mapping[str, object], *keys: str) -> Optional[str
     return None
 
 
+def _container_image_digest(metadata: Mapping[str, object], *, task_id: str) -> Optional[str]:
+    runtime_identity = metadata.get("runtime_identity")
+    nested = runtime_identity if isinstance(runtime_identity, Mapping) else {}
+    candidates = (
+        ("image_digest", metadata.get("image_digest")),
+        ("imageDigest", metadata.get("imageDigest")),
+        ("runtime_identity.image_digest", nested.get("image_digest")),
+        ("runtime_identity.imageDigest", nested.get("imageDigest")),
+    )
+    valid: list[tuple[str, str]] = []
+    malformed: list[str] = []
+    for field, raw in candidates:
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        if isinstance(raw, str) and _DIGEST.fullmatch(raw):
+            valid.append((field, raw))
+        else:
+            malformed.append(field)
+    unique = {digest for _, digest in valid}
+    if len(unique) > 1 or (unique and malformed):
+        fields = ", ".join([*(field for field, _ in valid), *malformed])
+        raise TargetPinRefusal(
+            TargetPinCode.IMAGE_UNRESOLVED,
+            f"synth_containers target {task_id!r} reported contradictory image digests across {fields}",
+        )
+    return next(iter(unique), None)
+
+
 def resolve_container_identity(
     metadata: Mapping[str, object], *, task_id: str
 ) -> ResolvedTargetIdentity:
     """Resolve a Synth Containers target identity from its ``GET /metadata`` document.
 
-    The image digest comes from the container's self-reported ``image_digest``; the evaluator
-    digest from ``evaluator_digest`` when reported, otherwise the canonical digest of the metadata
-    document (which covers the container's versioned rollout contract).
+    The image digest comes from the container's self-reported ``image_digest``, ``imageDigest``,
+    ``runtime_identity.image_digest``, or ``runtime_identity.imageDigest`` (refusing contradictory
+    values); the evaluator digest comes from ``evaluator_digest`` when reported, otherwise the
+    canonical digest of the metadata document (which covers the container's versioned rollout
+    contract).
     """
     image_ref = metadata.get("image") if isinstance(metadata.get("image"), str) else None
     return ResolvedTargetIdentity(
         kind=TargetIdentityKind.SYNTH_CONTAINERS,
         task_id=task_id,
         image_ref=image_ref,  # type: ignore[arg-type]
-        image_digest=_optional_digest(metadata, "image_digest"),
+        image_digest=_container_image_digest(metadata, task_id=task_id),
         evaluator_digest=_optional_digest(metadata, "evaluator_digest") or sha256_json(metadata),
     )

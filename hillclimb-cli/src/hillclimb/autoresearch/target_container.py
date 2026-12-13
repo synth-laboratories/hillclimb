@@ -14,6 +14,7 @@ from typing import Any, Mapping, Optional
 import httpx
 
 from ..program import Program
+from ..sdk.eval_diagnostics import EvalDiagnosticsError, normalize_eval_diagnostics
 from ..target_identity import (
     ResolvedTargetIdentity,
     TargetIdentityKind,
@@ -26,6 +27,25 @@ from .target_types import TargetEvalResult, TargetEvalStatus, TargetProgramSpec
 from .topologies.base import AgentSlot
 
 __all__ = ["ContainerTargetAdapter"]
+
+
+def _format_task_diagnostics(raw: object) -> list[str]:
+    """Normalize either legacy ``list[str]`` or ``hillclimb.eval_diagnostics.v1`` dicts."""
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, str)]
+    if isinstance(raw, Mapping):
+        try:
+            norm = normalize_eval_diagnostics(raw)
+        except EvalDiagnosticsError as exc:
+            raise ValueError(str(exc)) from exc
+        if norm is None:
+            return []
+        return [
+            part
+            for part in (norm.error, norm.feedback, *norm.failing_assertions, norm.trace_excerpt)
+            if part
+        ]
+    return []
 
 
 def _sha256_mapping(candidate: Mapping[str, str]) -> str:
@@ -341,12 +361,11 @@ class ContainerTargetAdapter:
                     if type(raw_val) in (int, float) and math.isfinite(float(raw_val)):
                         scores.append(float(raw_val))
                     cost_val = r_doc.get("cost_usd")
+                    if (diagnostics := r_doc.get("diagnostics")) is not None:
+                        task_feedback.extend(_format_task_diagnostics(diagnostics))
+                    if isinstance(feedback := r_doc.get("feedback"), str):
+                        task_feedback.append(feedback)
                     if task_id is not None:
-                        diagnostics = r_doc.get("diagnostics")
-                        if isinstance(diagnostics, list):
-                            task_feedback = [item for item in diagnostics if isinstance(item, str)]
-                        if isinstance(feedback := r_doc.get("feedback"), str):
-                            task_feedback.append(feedback)
                         if type(cost_micros := r_doc.get("cost_micros")) is int and cost_micros >= 0:
                             cost_val = cost_micros / 1_000_000
                         if type(tokens := r_doc.get("tokens")) is int and tokens >= 0:
@@ -453,6 +472,12 @@ class ContainerTargetAdapter:
             if isinstance(events, list):
                 for record in reversed(events):
                     payload = record.get("payload") if isinstance(record, Mapping) else None
-                    if isinstance(payload, Mapping) and isinstance(feedback := payload.get("feedback"), str):
-                        return {**reward, "feedback": feedback}
+                    if isinstance(payload, Mapping):
+                        extra: dict[str, Any] = {}
+                        if payload.get("diagnostics") is not None:
+                            extra["diagnostics"] = payload["diagnostics"]
+                        if isinstance(feedback := payload.get("feedback"), str):
+                            extra["feedback"] = feedback
+                        if extra:
+                            return {**reward, **extra}
         return reward

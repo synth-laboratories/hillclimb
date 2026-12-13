@@ -427,7 +427,39 @@ class _LoopbackProposerServer:
             candidate_text = candidate_text[: self.guidelines.max_chars]
         return {lever: candidate_text}
 
-    def _handle_gepa(self, system_text: str, user_text: str) -> str:
+    def _extract_parent_map(
+        self, user_text: str, payload: Optional[Mapping[str, Any]] = None
+    ) -> dict[str, str]:
+        parsed = payload
+        if parsed is None and user_text.strip().startswith("{"):
+            try:
+                loaded = json.loads(user_text)
+            except json.JSONDecodeError:
+                loaded = None
+            parsed = loaded if isinstance(loaded, Mapping) else None
+        if not isinstance(parsed, Mapping):
+            return dict(self.seed_map)
+        sources: list[Mapping[str, Any]] = [parsed]
+        nested_input = parsed.get("input")
+        if isinstance(nested_input, Mapping):
+            sources.append(nested_input)
+        for source in sources:
+            for key in ("parent_prompts", "current_prompts", "prompts", "parent", "parent_policy", "candidate"):
+                raw = source.get(key)
+                if not isinstance(raw, Mapping):
+                    continue
+                inner = raw.get("prompts") if isinstance(raw.get("prompts"), Mapping) else raw
+                if (
+                    inner
+                    and all(isinstance(v, str) for v in inner.values())
+                    and (any(str(k) in self.seed_map for k in inner) or not set(map(str, inner)) <= {"id", "policy_id"})
+                ):
+                    return {**self.seed_map, **{str(k): v for k, v in inner.items()}}
+        return dict(self.seed_map)
+
+    def _handle_gepa(
+        self, system_text: str, user_text: str, payload: Optional[Mapping[str, Any]] = None
+    ) -> str:
         lever = (
             self.write_mask.mutable_levers[0]
             if self.write_mask.mutable_levers
@@ -437,6 +469,7 @@ class _LoopbackProposerServer:
             if f"`{candidate_lever}`" in system_text or f"`{candidate_lever}`" in user_text:
                 lever = candidate_lever
                 break
+        parent_map = self._extract_parent_map(user_text, payload)
         if self.proposer_fn is not None:
             feedback_lines = [
                 line.strip()
@@ -449,7 +482,7 @@ class _LoopbackProposerServer:
             proposed = self.proposer_fn(
                 {
                     "lever": lever,
-                    "parent": dict(self.seed_map),
+                    "parent": parent_map,
                     "feedback": feedback_lines,
                     "system": system_text,
                     "user": user_text,
@@ -650,7 +683,11 @@ class _LoopbackProposerServer:
                 elif mapo_payload is not None:
                     reply_text = proposer._handle_mapo(mapo_payload)
                 else:
-                    reply_text = proposer._handle_gepa(system_text, user_text)
+                    reply_text = proposer._handle_gepa(
+                        system_text,
+                        user_text,
+                        parsed_user if isinstance(parsed_user, Mapping) else None,
+                    )
             except OptimizerConfigError as error:
                 raise HTTPException(422, str(error)) from error
 

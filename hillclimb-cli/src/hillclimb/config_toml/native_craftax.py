@@ -2,27 +2,39 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 import json
 import os
+import shutil
 import subprocess
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from uuid import UUID
 
+from ..logs import PreflightCode, PreflightError
+from ..target_identity import TargetPinRefusal, parse_digest
 from ._common import OptimizerConfigError
 
 __all__ = [
+    "CRAFTAX_DOCKER_TIMEOUT_SECONDS",
     "CRAFTAX_SUITE",
+    "CraftaxImageReadiness",
     "SHOAL_ORIGINS",
     "ShoalDeployment",
     "ShoalOriginUnknown",
     "compile_native_craftax",
+    "craftax_compiler_image",
+    "require_craftax_compiler_image",
 ]
 
 CRAFTAX_SUITE = "craftax-classic-rust-policy-v1"
+CRAFTAX_DOCKER_TIMEOUT_SECONDS = 8
 _POLICY_PATH = "submission/policy.rs"
+_STDERR_DETAIL_MAX = 240
 
 
 class ShoalDeployment(StrEnum):
@@ -147,6 +159,8 @@ def compile_native_craftax(plan, run_id: UUID | str | None, daemon: str) -> dict
     try:
         campaign = json.loads(result.stdout)
         runtime = campaign["runtime"]["craftax"]
+        target_cfg = runtime["target"]
+        parse_digest(target_cfg["image"], field="runtime.craftax.target.image")
         role = runtime["role"]
         search = campaign["search"]
         valid = (
@@ -162,8 +176,8 @@ def compile_native_craftax(plan, run_id: UUID | str | None, daemon: str) -> dict
             and len(search["validation"]) == recipe["validation"]
             and len(search["final_test"]) == recipe["heldout"]
         )
-    except (KeyError, ValueError, TypeError) as error:
-        raise OptimizerConfigError("Installed daemon returned an invalid Craftax manifest") from error
+    except (KeyError, ValueError, TypeError, TargetPinRefusal) as error:
+        raise OptimizerConfigError(f"Installed daemon returned an invalid Craftax manifest: {error}") from error
     if not valid:
         raise OptimizerConfigError("Native Craftax manifest conflicts with the approved recipe")
     if plan.evaluations_max is not None:
@@ -201,3 +215,129 @@ def cap_queue_lane(queue: dict, key: str, cap: int) -> None:
     rollout = min(total - queue[proposer_key], capped - 1)
     queue[key] = capped
     queue[proposer_key] = capped - rollout
+
+
+@dataclass(frozen=True, slots=True)
+class CraftaxImageReadiness:
+    """Verified presence of the pinned Craftax compiler image on the active Docker daemon."""
+
+    image: str
+    docker_daemon_id: str
+    ready: bool = True
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "image": self.image,
+            "ready": self.ready,
+            "docker_daemon_id": self.docker_daemon_id,
+        }
+
+
+def _stderr_detail(raw: str) -> str:
+    cleaned = " ".join(
+        "".join(ch if ch.isprintable() else " " for ch in raw).split()
+    )
+    if len(cleaned) <= _STDERR_DETAIL_MAX:
+        return cleaned
+    return f"{cleaned[:_STDERR_DETAIL_MAX - 3]}..."
+
+
+def craftax_compiler_image(campaign: Mapping[str, Any]) -> str:
+    """Return the validated ``sha256:...`` digest from ``runtime.craftax.target.image``."""
+    try:
+        raw = campaign["runtime"]["craftax"]["target"]["image"]
+        return parse_digest(raw, field="runtime.craftax.target.image")
+    except (KeyError, TypeError, TargetPinRefusal) as error:
+        raise PreflightError(
+            f"Native Craftax manifest lacks a valid pinned compiler image digest: {error}",
+            code=PreflightCode.INVALID_REQUEST,
+        ) from error
+
+
+def require_craftax_compiler_image(
+    campaign: Mapping[str, Any],
+    *,
+    timeout: float = CRAFTAX_DOCKER_TIMEOUT_SECONDS,
+) -> CraftaxImageReadiness:
+    """Verify the active Docker daemon is reachable and holds the exact pinned compiler image."""
+    expected = craftax_compiler_image(campaign)
+    docker = shutil.which("docker")
+    if docker is None:
+        raise PreflightError(
+            f"Native Craftax requires Docker to verify pinned compiler image {expected}, "
+            "but `docker` was not found on PATH",
+            code=PreflightCode.CRAFTAX_DOCKER_UNAVAILABLE,
+            details={"image": expected, "ready": False},
+        )
+    options: dict[str, Any] = {
+        "check": False,
+        "capture_output": True,
+        "text": True,
+        "stdin": subprocess.DEVNULL,
+        "timeout": timeout,
+    }
+    try:
+        info = subprocess.run([docker, "info", "--format", "{{.ID}}"], **options)
+    except subprocess.TimeoutExpired as error:
+        raise PreflightError(
+            f"Timed out probing the active Docker daemon while verifying Craftax compiler image {expected}",
+            code=PreflightCode.CRAFTAX_DOCKER_UNAVAILABLE,
+            details={"image": expected, "ready": False},
+        ) from error
+    except OSError as error:
+        raise PreflightError(
+            f"Could not execute Docker while verifying Craftax compiler image {expected}: {error}",
+            code=PreflightCode.CRAFTAX_DOCKER_UNAVAILABLE,
+            details={"image": expected, "ready": False},
+        ) from error
+    daemon_id = info.stdout.strip()
+    if info.returncode != 0 or not daemon_id or "\n" in daemon_id:
+        detail = _stderr_detail(info.stderr)
+        suffix = f": {detail}" if detail else f" (exit {info.returncode})"
+        raise PreflightError(
+            f"Active Docker daemon is unavailable while verifying Craftax compiler image {expected}{suffix}",
+            code=PreflightCode.CRAFTAX_DOCKER_UNAVAILABLE,
+            details={"image": expected, "ready": False},
+        )
+
+    try:
+        inspect = subprocess.run(
+            [docker, "image", "inspect", "--format", "{{.Id}}", expected], **options
+        )
+    except subprocess.TimeoutExpired as error:
+        raise PreflightError(
+            f"Timed out inspecting Craftax compiler image {expected} on the active Docker daemon",
+            code=PreflightCode.CRAFTAX_DOCKER_UNAVAILABLE,
+            details={"image": expected, "ready": False},
+        ) from error
+    except OSError as error:
+        raise PreflightError(
+            f"Could not execute Docker image inspect for Craftax compiler image {expected}: {error}",
+            code=PreflightCode.CRAFTAX_DOCKER_UNAVAILABLE,
+            details={"image": expected, "ready": False},
+        ) from error
+    if inspect.returncode != 0:
+        detail = _stderr_detail(inspect.stderr)
+        suffix = f": {detail}" if detail else f" (exit {inspect.returncode})"
+        raise PreflightError(
+            f"Native Craftax compiler image {expected} is not present on the active Docker daemon{suffix}",
+            code=PreflightCode.CRAFTAX_IMAGE_UNAVAILABLE,
+            details={"image": expected, "ready": False},
+        )
+
+    raw_observed = _stderr_detail(inspect.stdout)
+    try:
+        observed = parse_digest(inspect.stdout.strip(), field="docker image ID")
+    except TargetPinRefusal as error:
+        raise PreflightError(
+            f"Active Docker daemon returned a malformed ID {raw_observed!r} for Craftax compiler image {expected}",
+            code=PreflightCode.CRAFTAX_IMAGE_DIGEST_MISMATCH,
+            details={"image": expected, "observed_image": raw_observed, "ready": False},
+        ) from error
+    if observed != expected:
+        raise PreflightError(
+            f"Active Docker daemon resolved Craftax compiler image {expected} to mismatched ID {observed}",
+            code=PreflightCode.CRAFTAX_IMAGE_DIGEST_MISMATCH,
+            details={"image": expected, "observed_image": observed, "ready": False},
+        )
+    return CraftaxImageReadiness(image=expected, docker_daemon_id=daemon_id, ready=True)

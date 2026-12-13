@@ -11,6 +11,7 @@ import httpx
 
 from .client import HillclimbError
 from .direct_sandboxes import DirectSandboxDirectory
+from .gateway_observation import _is_missing_route_404
 from .private_services import PrivateServiceDirectory
 from .scorer_readiness import ScorerReadinessDirectory
 from .synth_v1_streams import (
@@ -81,6 +82,8 @@ def get_run_logs_request(
         except ValueError:
             data = None
     if resp.status_code == 404:
+        raw_code = ""
+        detail = ""
         if isinstance(data, Mapping):
             err_obj = data.get("error") if isinstance(data.get("error"), Mapping) else {}
             raw_type = str(
@@ -107,12 +110,11 @@ def get_run_logs_request(
                     "reason": "This run has no retained searchable logs.",
                     "fallback_tools": fallback_tools,
                 }
-            if raw_code == "route_not_found":
-                if mark_route_unsupported is not None:
-                    mark_route_unsupported("logs")
-                return route_unavailable
-            if raw_code in {"", "not_found"} and detail == "Not Found":
-                return route_unavailable
+        if _is_missing_route_404(resp):
+            if raw_code == "route_not_found" and mark_route_unsupported is not None:
+                mark_route_unsupported("logs")
+            return route_unavailable
+        if isinstance(data, Mapping):
             raise HillclimbError(
                 f"GET {path} returned 404 ({raw_code or 'unknown'}): {detail or 'Run logs not found'}"
             )

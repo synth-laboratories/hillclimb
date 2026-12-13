@@ -5,6 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 from .. import launcher
+from ..run_results import ATTEMPTS_AFTER_MAX
 from .capabilities import McpToolName
 from .wire_ids import MAX_INLINE_OUTPUT_BYTES
 
@@ -111,6 +112,7 @@ def _tool_definitions(*, include_session_tools: bool = False) -> list[dict[str, 
                     "request_path": {"type": "string"},
                     "config": {"type": "object"},
                     "config_path": {"type": "string"},
+                    "proposer_guidance": {"type": "object"},
                     "dry_run": {"type": "boolean"},
                     "algorithm": {"type": "string", "enum": list(launcher.ALGORITHM_CHOICES)},
                     "experimental": {"type": "boolean"},
@@ -272,6 +274,10 @@ def _tool_definitions(*, include_session_tools: bool = False) -> list[dict[str, 
                 "properties": {
                     "run_id": {"type": "string"},
                     "projection": {"type": "string", "enum": ["hillclimb.cli.results.v1"]},
+                    "attempts_after": {
+                        "type": "integer", "minimum": 0, "maximum": ATTEMPTS_AFTER_MAX,
+                        "description": "With the hillclimb.cli.results.v1 projection, read Temper attempts after this slot index; pass the previous page's attempts_next_after.",
+                    },
                     "include_champion_while_running": {"type": "boolean", "default": False},
                     "directory": {"type": "string"},
                 },

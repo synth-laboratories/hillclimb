@@ -84,9 +84,12 @@ def create_sandbox(
     placement: Optional[SandboxPlacement] = None,
     max_wall_seconds: float = 1200.0,
     emit_fn: Optional[Callable[[str], None]] = None,
+    docker_image_id: Optional[str] = None,
 ) -> SandboxBackend:
     """Instantiate a sandbox backend by canonical provider name (`modal`, `daytona`, `docker`, `boat`)."""
     key = (provider or "modal").strip().lower()
+    if docker_image_id is not None and key != "docker":
+        raise ValueError("An immutable local Docker image ID requires the Docker backend")
     if key == "boat":
         return BoatJobSandbox(
             run_id=run_id,
@@ -116,6 +119,7 @@ def create_sandbox(
         )
     if key == "docker":
         return DockerSandbox(
+            image=docker_image_id,
             run_id=run_id,
             label_slug=label_slug,
             task_source_dir=task_source_dir,

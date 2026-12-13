@@ -287,6 +287,13 @@ def _rex_command(arguments: list[str], *, operation: str) -> str:
     except FileNotFoundError as exc:
         raise RuntimeError("Rex CLI is unavailable") from exc
     except subprocess.CalledProcessError as exc:
+        diagnostic = (exc.stderr or "").lower()
+        if "remote control" in diagnostic and any(
+            word in diagnostic for word in ("disabled", "denied", "enable", "allow")
+        ):
+            raise RuntimeError(
+                "Enable Remote Control in Rex under Settings → General → Client Info."
+            ) from exc
         raise RuntimeError(f"Rex could not {operation} (exit {exc.returncode})") from exc
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"Rex could not {operation}: request timed out") from exc

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,7 @@ from ..launcher import ALGORITHM_CHOICES, OptimizerType, optimizer_type_for
 from ..program import MeasuredU64
 from ..request.errors import Money, known_u64, unavailable_u64
 from ..request.plan_types import ResolvedRunPlan
+from .heldout import HeldoutStatus
 
 if TYPE_CHECKING:
     from .campaign import OptimizationResult
@@ -22,10 +24,25 @@ RUN_RECEIPT_SCHEMA_V2 = "synth.run.receipt.v2"
 
 
 def _plain(value: object) -> object:
-    """Deep-copy read-only mappings back to JSON-serializable dicts."""
+    """Deep-copy read-only mappings and sequences back to JSON-serializable structures."""
     if isinstance(value, Mapping):
         return {str(key): _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
     return value
+
+
+def _freeze_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return _freeze_mapping(value)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    return value
+
+
+def _freeze_mapping(value: Mapping[str, object]) -> MappingProxyType[str, object]:
+    """Recursively wrap a mapping in read-only proxies for immutable receipts."""
+    return MappingProxyType({str(key): _freeze_value(item) for key, item in value.items()})
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +84,14 @@ class RunReceipt:
     # Harbor / Synth Containers image + evaluator digests (and pins) resolved at launch (SYN-6484);
     # None for targets without a container identity.
     target_identity: Optional[Mapping[str, object]] = None
+    # Explicit post-search held-out verification outcome when a held-out split was evaluated.
+    heldout_status: Optional[HeldoutStatus] = None
+    heldout_error: Optional[Mapping[str, object]] = None
+    # Explicit AR semantics version stamp (`ar-v1`, `ar-v2-lane-anchored`) on autoresearch runs.
+    ar_semantics_version: Optional[str] = None
+    # Typed per-request GEPA proposer guidance (verbatim) and canonical SHA-256 digest.
+    proposer_guidance: Optional[Mapping[str, object]] = None
+    proposer_guidance_sha256: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.optimizer_type is None:
@@ -85,6 +110,39 @@ class RunReceipt:
             raise ValueError(
                 f"RunReceipt.optimizer_type must be OptimizerType, got {type(self.optimizer_type).__name__}"
             )
+        if self.ar_semantics_version is None and self.plan is not None and self.plan.ar_semantics_version is not None:
+            object.__setattr__(self, "ar_semantics_version", self.plan.ar_semantics_version)
+        if self.proposer_guidance is None and self.plan is not None and self.plan.proposer_guidance is not None:
+            from ..proposer_guidance import normalize_proposer_guidance
+
+            plan_pg = normalize_proposer_guidance(self.plan.proposer_guidance)
+            if plan_pg is not None:
+                object.__setattr__(self, "proposer_guidance", _freeze_mapping(plan_pg.to_dict()))
+                if self.proposer_guidance_sha256 is None:
+                    object.__setattr__(
+                        self,
+                        "proposer_guidance_sha256",
+                        self.plan.proposer_guidance_sha256 or plan_pg.sha256(),
+                    )
+        elif self.proposer_guidance is not None:
+            from ..proposer_guidance import normalize_proposer_guidance
+
+            norm_pg = normalize_proposer_guidance(self.proposer_guidance)
+            assert norm_pg is not None
+            object.__setattr__(self, "proposer_guidance", _freeze_mapping(norm_pg.to_dict()))
+            if self.proposer_guidance_sha256 is None:
+                object.__setattr__(self, "proposer_guidance_sha256", norm_pg.sha256())
+        if self.ar_semantics_version is not None:
+            from ..autoresearch.topologies.lane_diversity import VALID_AR_SEMANTICS_VERSIONS
+
+            if (
+                not isinstance(self.ar_semantics_version, str)
+                or self.ar_semantics_version not in VALID_AR_SEMANTICS_VERSIONS
+            ):
+                raise ValueError(
+                    f"RunReceipt.ar_semantics_version must be one of "
+                    f"{sorted(VALID_AR_SEMANTICS_VERSIONS)}, got {self.ar_semantics_version!r}"
+                )
         object.__setattr__(self, "best_candidate_map", MappingProxyType(dict(self.best_candidate_map)))
         object.__setattr__(self, "val_scores", MappingProxyType(dict(self.val_scores)))
         if self.champion_policy is not None:
@@ -93,6 +151,27 @@ class RunReceipt:
             object.__setattr__(self, "index_spend", MappingProxyType(dict(self.index_spend)))
         if self.target_identity is not None:
             object.__setattr__(self, "target_identity", MappingProxyType(dict(self.target_identity)))
+        if isinstance(self.heldout_status, str) and not isinstance(self.heldout_status, HeldoutStatus):
+            object.__setattr__(self, "heldout_status", HeldoutStatus(self.heldout_status.strip().lower()))
+        elif self.heldout_status is not None and not isinstance(self.heldout_status, HeldoutStatus):
+            raise ValueError(
+                f"RunReceipt.heldout_status must be HeldoutStatus, got {type(self.heldout_status).__name__}"
+            )
+        if self.heldout_error is not None:
+            if self.heldout_status is not HeldoutStatus.UNAVAILABLE:
+                raise ValueError("RunReceipt.heldout_error requires heldout_status='unavailable'")
+            object.__setattr__(self, "heldout_error", _freeze_mapping(self.heldout_error))
+        if isinstance(self.heldout_score, bool):
+            raise ValueError("RunReceipt.heldout_score must be numeric, got bool")
+        if isinstance(self.seed_heldout_score, bool):
+            raise ValueError("RunReceipt.seed_heldout_score must be numeric, got bool")
+        if self.heldout_status is not None:
+            if self.heldout_score is not None and not math.isfinite(self.heldout_score):
+                raise ValueError("RunReceipt.heldout_score must be finite when heldout_status is set")
+            if self.seed_heldout_score is not None and not math.isfinite(self.seed_heldout_score):
+                raise ValueError("RunReceipt.seed_heldout_score must be finite when heldout_status is set")
+            if self.heldout_status is HeldoutStatus.MEASURED and self.heldout_score is None:
+                raise ValueError("RunReceipt.heldout_status='measured' requires a finite heldout_score")
         object.__setattr__(
             self,
             "objective_metrics",
@@ -183,6 +262,25 @@ class RunReceipt:
             skills_read=tuple(skills_read),
             candidate_maps=result.candidate_maps,
             target_identity=result.target_identity,
+            heldout_status=result.heldout_status,
+            heldout_error=result.heldout_error,
+            ar_semantics_version=plan.ar_semantics_version if plan is not None else None,
+            proposer_guidance=(
+                result.proposer_guidance
+                if result.proposer_guidance is not None
+                else (
+                    plan.proposer_guidance.to_dict()
+                    if plan is not None
+                    and plan.proposer_guidance is not None
+                    and hasattr(plan.proposer_guidance, "to_dict")
+                    else None
+                )
+            ),
+            proposer_guidance_sha256=(
+                result.proposer_guidance_sha256
+                if result.proposer_guidance_sha256 is not None
+                else (plan.proposer_guidance_sha256 if plan is not None else None)
+            ),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -204,6 +302,11 @@ class RunReceipt:
             "algorithm": self.algorithm,
             "topology": self.topology,
             "topology_spec_id": self.topology_spec_id,
+            **(
+                {"ar_semantics_version": self.ar_semantics_version}
+                if self.ar_semantics_version is not None
+                else {}
+            ),
             "champion_policy_id": self.champion_policy_id,
             **({"champion_policy": dict(self.champion_policy)} if self.champion_policy is not None else {}),
             "best_candidate": self.best_candidate,
@@ -212,6 +315,16 @@ class RunReceipt:
             "best_score": self.best_score,
             "heldout_score": self.heldout_score,
             "seed_heldout_score": self.seed_heldout_score,
+            **(
+                {"heldout_status": self.heldout_status.value}
+                if self.heldout_status is not None
+                else {}
+            ),
+            **(
+                {"heldout_error": _plain(self.heldout_error)}
+                if self.heldout_error is not None
+                else {}
+            ),
             "spent_usd": self.spent_usd_usd_str_or_none(),
             "spent_usd_micros": spent_wire,
             "tokens_used": tokens_wire,
@@ -237,6 +350,16 @@ class RunReceipt:
             **(
                 {"target_identity": _plain(self.target_identity)}
                 if self.target_identity is not None
+                else {}
+            ),
+            **(
+                {"proposer_guidance": _plain(self.proposer_guidance)}
+                if self.proposer_guidance is not None
+                else {}
+            ),
+            **(
+                {"proposer_guidance_sha256": self.proposer_guidance_sha256}
+                if self.proposer_guidance_sha256 is not None
                 else {}
             ),
         }

@@ -19,12 +19,12 @@ from ..research_work import (
     snapshot_view,
 )
 from .checkpoint_artifacts import project_research_evidence
+from .executor import EventStreamCursor
 from .manager import RunManager
 from .research_handoff import MAX_PORTABLE_BYTES, adopt_finding, export_finding
 from .store import SwarmsStore
 from .temper_boxes_store import TemperBoxStore
 from .wire import (
-    gateway_owner_authorized,
     SwarmsHttpError,
     build_event_page,
     build_run_event,
@@ -33,6 +33,7 @@ from .wire import (
     build_run_message_page,
     build_run_page,
     build_run_snapshot,
+    gateway_owner_authorized,
     validate_wire_id,
 )
 from .wire_views import build_run_snapshot_bundle
@@ -181,6 +182,8 @@ def build_runs_router(
     @router.post("/v1/runs/preflight")
     async def preflight_run(request: Request) -> JSONResponse:
         body = await _read_json_object(request)
+        if "project_id" in body:
+            require_research_owner(request)
         report = await asyncio.to_thread(manager.preflight_run, body)
         return _json_response(200, report)
 
@@ -188,7 +191,11 @@ def build_runs_router(
     async def create_run(request: Request) -> JSONResponse:
         body = await _read_json_object(request)
         idem_key = request.headers.get("Idempotency-Key")
-        status, payload, replayed = manager.launch_run(body, idempotency_key=idem_key)
+        if "project_id" in body:
+            require_research_owner(request)
+        status, payload, replayed = await asyncio.to_thread(
+            manager.launch_run, body, idempotency_key=idem_key,
+        )
         return _json_response(status, payload, replayed=replayed)
 
     @router.get("/v1/runs")
@@ -333,6 +340,16 @@ def build_runs_router(
         if "text/event-stream" in accept.lower():
             manager._require_run(run_id)
             last_event_id = request.headers.get("last-event-id")
+            try:
+                resume = EventStreamCursor.parse(last_event_id)
+                if resume.sequence:
+                    _, _, _, latest = manager.store.list_events(run_id, limit=1, after_sequence=resume.sequence)
+                    if latest is None or resume.sequence > int(latest):
+                        raise ValueError("Last-Event-ID is ahead of the run journal")
+            except ValueError as error:
+                raise SwarmsHttpError(
+                    422, code="invalid_cursor", title="Invalid event stream cursor", detail=str(error),
+                ) from error
             return StreamingResponse(
                 manager.subscribe_sse(run_id, last_event_id=last_event_id),
                 media_type="text/event-stream",
@@ -363,14 +380,18 @@ def build_runs_router(
     async def pause_run(request: Request, run_id: str) -> JSONResponse:
         await _require_empty_body(request)
         idem_key = request.headers.get("Idempotency-Key")
-        status, payload, replayed = manager.pause_run(run_id, idempotency_key=idem_key)
+        status, payload, replayed = await asyncio.to_thread(
+            manager.pause_run, run_id, idempotency_key=idem_key,
+        )
         return _json_response(status, payload, replayed=replayed)
 
     @router.post("/v1/runs/{run_id}/resume")
     async def resume_run(request: Request, run_id: str) -> JSONResponse:
         await _require_empty_body(request)
         idem_key = request.headers.get("Idempotency-Key")
-        status, payload, replayed = manager.resume_run(run_id, idempotency_key=idem_key)
+        status, payload, replayed = await asyncio.to_thread(
+            manager.resume_run, run_id, idempotency_key=idem_key,
+        )
         return _json_response(status, payload, replayed=replayed)
 
     @router.post("/v1/runs/{run_id}/cancel")
@@ -420,15 +441,17 @@ def build_runs_router(
     async def update_run_limits(request: Request, run_id: str) -> JSONResponse:
         body = await _read_json_object(request)
         idem_key = request.headers.get("Idempotency-Key")
-        status, payload, replayed = manager.update_limits(run_id, body, idempotency_key=idem_key)
+        status, payload, replayed = await asyncio.to_thread(
+            manager.update_limits, run_id, body, idempotency_key=idem_key,
+        )
         return _json_response(status, payload, replayed=replayed)
 
     @router.post("/v1/runs/{run_id}/messages")
     async def send_run_message(request: Request, run_id: str) -> JSONResponse:
         body = await _read_json_object(request)
         idem_key = request.headers.get("Idempotency-Key")
-        status, payload, replayed = manager.send_message(
-            run_id,
+        status, payload, replayed = await asyncio.to_thread(
+            manager.send_message, run_id,
             kind=str(body.get("kind") or ""),
             text=str(body.get("text") or ""),
             recipient=body.get("recipient", "run"),

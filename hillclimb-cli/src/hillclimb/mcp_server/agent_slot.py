@@ -10,19 +10,30 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Optional, TextIO
 
 from ..request.errors import RequestRefusalError
 from ..request.skills import PathSecurityError, SkillBundle
+from .agent_slot_manifest import build_slot_manifest as build_slot_manifest
 from .agent_slot_schemas import (
     build_agent_slot_tool_schemas,
     execute_slot_temper_box_tool,
 )
-from .capabilities import _SUPPORTED_PROTOCOL_VERSIONS, MCP_PROTOCOL_VERSION, package_version
+from .capabilities import (
+    _SUPPORTED_PROTOCOL_VERSIONS,
+    MCP_PROTOCOL_VERSION,
+    package_version,
+)
 from .failures import _SEARCH_SPLITS, _inspect_ledger_failures
-from .index_host import INDEX_TOOL_NAMES, CoreIndexTransport, IndexHost, IndexToolError, IndexTransport
+from .index_host import (
+    INDEX_TOOL_NAMES,
+    CoreIndexTransport,
+    IndexHost,
+    IndexToolError,
+    IndexTransport,
+)
 from .index_ledger import INDEX_LEDGER_FILENAME, IndexLedger
 from .session import _JsonRpcError
 from .slot_board import SlotBoardStore, decode_slot_token, resolve_research_board_path
@@ -90,39 +101,6 @@ def _open_temper_box_store(db_path: Path) -> Any:
     if mod is None:
         mod = importlib.import_module("hillclimb.swarms_server.temper_boxes_store")
     return mod.TemperBoxStore(db_path)
-
-
-def build_slot_manifest(
-    *,
-    context_bundle: Any,
-    run_dir: Path,
-    objectives: Mapping[str, Any],
-    constraints: Mapping[str, Any],
-    preferences: Mapping[str, Any],
-    questions_max: int = 0,
-    champion: Optional[Mapping[str, Any]] = None,
-    contenders: Sequence[Mapping[str, Any]] = (),
-    workspace_root: Optional[Path] = None,
-    temper_boxes_db: Optional[Path | str] = None,
-) -> dict[str, Any]:
-    """Build a self-contained JSON manifest for `<run_dir>/slots/<slot_tag>.json`."""
-    base = dict(context_bundle.to_manifest_dict())
-    base.update(
-        {
-            "run_dir": str(run_dir.resolve()),
-            "workspace_root": str((workspace_root or run_dir).resolve()),
-            "objectives": dict(objectives),
-            "constraints": dict(constraints),
-            "preferences": dict(preferences),
-            "questions_max": int(questions_max),
-            "champion": dict(champion or {}),
-            "contenders": [dict(c) for c in contenders],
-            "skills": [b.to_dict(include_content=True) for b in context_bundle.visible_skills],
-        }
-    )
-    if temper_boxes_db is not None:
-        base["temper_boxes_db"] = str(Path(temper_boxes_db).expanduser().resolve())
-    return base
 
 
 class AgentSlotMcpServer:

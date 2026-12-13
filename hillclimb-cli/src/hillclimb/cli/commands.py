@@ -7,7 +7,6 @@ import json
 import sys
 import tempfile
 import time
-import tomllib
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
@@ -15,13 +14,18 @@ from secrets import randbits
 from typing import Optional
 from uuid import UUID, uuid4
 
+import tomllib
+
 from .. import bench, inference, launcher
 from ..client import (
     Client,
     Command,
+    DaemonNotRunning,
     HillclimbError,
     Json,
     Run,
+)
+from ..client import (
     launch as _default_launch,
 )
 from ..config_toml import (
@@ -33,22 +37,28 @@ from ..config_toml import (
 from ..config_toml.compile import require_live_campaign
 from ..hold_status import build_hold, format_hold_lines
 from ..logs import (
-    ExitCode,
     TERMINAL_STATUSES,
+    ExitCode,
     PreflightCode,
     PreflightError,
     exit_code_for_status,
+    format_event_line,
     headless_exit_code,
     open_run_client,
     stream_logs,
 )
+from ..settled_run import read_settled_events, read_settled_snapshot
 from ..request import RUN_REQUEST_SCHEMA_V2
 from ..skill_template import init_project, install_skill
 from ..target_admission import require_container_target_capabilities
 from .auth_commands import execute_auth
-from .interaction import InputRequired, _is_json, _is_plain, can_prompt
+from .campaign_admission import _admit_preloaded_launch as _admit_preloaded_launch
+from .campaign_admission import _experimental_opt_in as _experimental_opt_in
+from .campaign_admission import _read_campaign_config as _read_campaign_config
+from .campaign_admission import _select_start as _select_start
 from .cancel import _cancel, _offline_status
 from .follow import _attach, _follow, _result
+from .interaction import InputRequired, _is_json, _is_plain, can_prompt
 from .v2_commands import (
     execute_limits_command,
     execute_messages_or_reply,
@@ -91,42 +101,6 @@ def _read_intervention(path: Optional[Path]) -> Optional[Json]:
         except (OSError, tomllib.TOMLDecodeError) as error:
             raise PreflightError(f"Invalid guidance TOML {guidance_path}: {error}") from error
     return arm
-
-
-def _experimental_opt_in(arguments: argparse.Namespace, contents: Optional[Mapping]) -> bool:
-    """The user's explicit opt-in: `--experimental`, or `experimental = true` in an AR request."""
-    if getattr(arguments, "experimental", False):
-        return True
-    if contents is None:
-        return False
-    from ..autoresearch.request import is_autoresearch_config_mapping, requested_autoresearch_admission
-
-    if is_autoresearch_config_mapping(contents):
-        return requested_autoresearch_admission(contents)[1]
-    # A daemon-format CampaignConfig carries the opt-in as its own top-level field.
-    return contents.get("experimental") is True
-
-
-def _admit_preloaded_launch(arguments: argparse.Namespace, preloaded: Mapping) -> None:
-    from ..autoresearch.request import is_autoresearch_config_mapping, requested_autoresearch_admission
-
-    if is_autoresearch_config_mapping(preloaded):
-        algorithm, _ = requested_autoresearch_admission(preloaded)
-    else:
-        algorithm = preloaded.get("algorithm_id")
-    if isinstance(algorithm, str):
-        launcher.require_shipped_algorithm(
-            algorithm, experimental=_experimental_opt_in(arguments, preloaded)
-        )
-
-
-def _read_campaign_config(path: Path) -> dict:
-    if not path.is_file():
-        raise PreflightError(f"Campaign configuration file not found: {path}")
-    try:
-        return launcher.read_config(path)
-    except (OSError, ValueError, tomllib.TOMLDecodeError, HillclimbError) as error:
-        raise PreflightError(f"Invalid campaign configuration {path}: {error}") from error
 
 
 def _new_run_id() -> UUID:
@@ -193,96 +167,6 @@ def _discover_single_run() -> UUID:
     if len(live) != 1:
         raise PreflightError(f"Specify a run ID ({len(live)} attachable runs)")
     return live[0]
-
-
-def _select_start(arguments: argparse.Namespace) -> bool:
-    algorithm = launcher.canonical_algorithm(arguments.algorithm) if arguments.algorithm else None
-    config = arguments.config or arguments.config_file
-    if algorithm is not None and config is None:
-        # No request document can carry the opt-in, so only the flag admits it.
-        launcher.require_shipped_algorithm(algorithm, experimental=_experimental_opt_in(arguments, None))
-    contents = None
-    target = None
-    if config is None:
-        if not arguments.container and not can_prompt(arguments):
-            raise InputRequired(arguments.operation, "request_required", "Pass --config PATH or --container ID.")
-        targets = launcher.containers(Path.cwd(), arguments.config_dir)
-        if arguments.container:
-            target = next((item for item in targets if item.id == arguments.container), None)
-            if target is None:
-                raise PreflightError(f"Unknown container {arguments.container!r}")
-        else:
-            try:
-                selection = launcher.pick_campaign(targets, algorithm)
-            except HillclimbError as error:
-                if "outside a terminal" in str(error):
-                    raise PreflightError(str(error)) from error
-                raise
-            if selection is None:
-                return False
-            target, algorithm, contents = selection
-    if target is not None:
-        launcher.require_shipped_algorithm(
-            target.algorithm, experimental=_experimental_opt_in(arguments, None)
-        )
-        if algorithm and target.algorithm != algorithm:
-            raise PreflightError(f"Container algorithm is {target.algorithm!r}, expected {algorithm!r}")
-        if target.id == "craftax-rs-gepa" and target.entrypoint is not None:
-            arguments.config_contents = launcher.craftax_manifest(target, arguments)
-            arguments.algorithm = None
-            arguments.seed = None
-            return True
-        if target.entrypoint is not None:
-            launcher.start_benchmark(target, arguments)
-            return False
-        config = target.config
-    if config is not None:
-        if contents is None:
-            contents = _read_campaign_config(config)
-        from ..autoresearch.request import is_autoresearch_config_mapping
-
-        if is_autoresearch_config_mapping(contents):
-            arguments.config = config
-            arguments.config_contents = contents
-            arguments.algorithm = algorithm
-            return True
-        if is_declarative_optimizer_toml(contents):
-            try:
-                opt_cfg = load_optimizer_toml(config)
-                if algorithm and opt_cfg.algorithm != algorithm:
-                    raise PreflightError(
-                        f"Campaign algorithm is {opt_cfg.algorithm!r}, expected {algorithm!r}"
-                    )
-                contents = compile_optimizer_toml_to_campaign(opt_cfg, seed_override=arguments.seed)
-            except OptimizerConfigError as error:
-                raise PreflightError(str(error)) from error
-            arguments.algorithm = None
-            arguments.seed = None
-            arguments.config = config
-            arguments.config_contents = contents
-            return True
-        configured = contents.get("algorithm_id")
-        if isinstance(configured, str):
-            launcher.require_shipped_algorithm(
-                configured, experimental=_experimental_opt_in(arguments, contents)
-            )
-        if not isinstance(configured, str) or configured not in launcher.ALGORITHM_CHOICES:
-            expected = ", ".join(launcher.ALGORITHM_CHOICES)
-            raise PreflightError(
-                f"Unsupported campaign algorithm {configured!r}; expected one of {expected}"
-            )
-        configured = launcher.canonical_algorithm(configured)
-        contents["algorithm_id"] = configured
-        if algorithm and configured != algorithm:
-            raise PreflightError(f"Campaign algorithm is {configured!r}, expected {algorithm!r}")
-        if arguments.seed is not None:
-            raise PreflightError("Set the seed in the campaign file")
-        arguments.algorithm = None
-    else:
-        arguments.algorithm = algorithm
-    arguments.config = config
-    arguments.config_contents = contents
-    return True
 
 
 def _print_capabilities_human(payload: Mapping[str, object]) -> None:
@@ -393,6 +277,18 @@ def _execute(arguments: argparse.Namespace) -> int:
             return int(ExitCode.COMPLETED)
         raise PreflightError(f"Unsupported skill action {arguments.skill_action!r}")
     if operation == "mcp":
+        if arguments.mcp_call is not None:
+            from .mcp_call import call_stdio_tool
+
+            if (
+                arguments.gateway_url is None or arguments.run_id is not None
+                or arguments.directory is not None or getattr(arguments, "agent_slot", None) is not None
+                or arguments.operator_tools or arguments.glyph_stream is not None
+            ):
+                raise PreflightError("--call requires the gateway MCP profile")
+            return call_stdio_tool(arguments)
+        if arguments.mcp_arguments is not None:
+            raise PreflightError("--arguments requires --call")
         from ..mcp_server import serve_stdio
 
         serve_stdio(
@@ -408,11 +304,22 @@ def _execute(arguments: argparse.Namespace) -> int:
             enable_operator_writes=getattr(arguments, "operator_write", False),
         )
         return int(ExitCode.COMPLETED)
+    if operation == "run" and getattr(arguments, "gateway_url", None) is not None:
+        from .results import launch_gateway_run
+
+        return launch_gateway_run(arguments)
+    if operation == "status":
+        if arguments.gateway_url is not None:
+            from .results import read_gateway_status
+
+            return read_gateway_status(arguments)
+        if isinstance(arguments.run_id, str):
+            raise PreflightError("A public run ID requires --gateway-url")
     if operation == "serve":
         import os
 
         try:
-            from ..swarms_server import SwarmsServerConfig, serve_uvicorn
+            from ..swarms_server import SwarmsServerConfig, default_state_dir, serve_uvicorn
         except ModuleNotFoundError as error:
             raise PreflightError(
                 f"`hillclimb serve` requires optional HTTP server dependencies ({error.name}); "
@@ -423,10 +330,16 @@ def _execute(arguments: argparse.Namespace) -> int:
         token = os.environ.get(token_env, "").strip() or None
         raw_daemon_url = getattr(arguments, "daemon_url", None)
         daemon_url = str(raw_daemon_url).strip() or None if raw_daemon_url else None
+        raw_state_dir = arguments.state_dir
+        state_dir = (
+            Path(raw_state_dir).expanduser().resolve()
+            if raw_state_dir is not None
+            else default_state_dir().resolve()
+        )
         cfg = SwarmsServerConfig(
             host=str(arguments.host),
             port=int(arguments.port),
-            state_dir=Path(arguments.state_dir).expanduser().resolve(),
+            state_dir=state_dir,
             api_token=token,
             no_auth=bool(arguments.no_auth),
             daemon_url=daemon_url,
@@ -447,18 +360,34 @@ def _execute(arguments: argparse.Namespace) -> int:
             run_id = _discover_single_run()
         if run_id is not None and run_id.version != 7:
             raise PreflightError("run ID must be a UUIDv7", code=PreflightCode.RUN_ID_NOT_UUIDV7)
-        with open_run_client(
-            run_id=run_id,
-            directory=arguments.directory,
-            url=arguments.url,
-            auth_token_env=arguments.auth_token_env,
-        ) as client:
-            final_status = stream_logs(
-                client,
-                follow=arguments.follow,
-                json_mode=json_mode,
-                after_seq=arguments.after_seq,
-            )
+        try:
+            with open_run_client(
+                run_id=run_id,
+                directory=arguments.directory,
+                url=arguments.url,
+                auth_token_env=arguments.auth_token_env,
+            ) as client:
+                final_status = stream_logs(
+                    client,
+                    follow=arguments.follow,
+                    json_mode=json_mode,
+                    after_seq=arguments.after_seq,
+                )
+        except DaemonNotRunning:
+            if arguments.url is not None or run_id is None:
+                raise
+            located = Run.locate(run_id, arguments.directory)
+            snapshot = read_settled_snapshot(located.directory, run_id)
+            if snapshot is None:
+                raise
+            for event in read_settled_events(
+                located.directory, run_id, after_seq=arguments.after_seq
+            ):
+                if json_mode:
+                    _result(event.envelope)
+                else:
+                    print(format_event_line(event.envelope), flush=True)
+            final_status = snapshot.status
         return status_exit(final_status)
 
     if operation == "tui":
@@ -636,7 +565,10 @@ def _execute(arguments: argparse.Namespace) -> int:
                 arguments, preloaded, run, launch_fn, json_mode=json_mode, plain_mode=plain_mode,
             )
         if operation == "run":
-            from ..autoresearch.request import is_autoresearch_algorithm, is_autoresearch_config_mapping
+            from ..autoresearch.request import (
+                is_autoresearch_algorithm,
+                is_autoresearch_config_mapping,
+            )
             from ..autoresearch.surface_bridge import run_autoresearch_cli
 
             if (
@@ -803,16 +735,22 @@ def _execute(arguments: argparse.Namespace) -> int:
     if operation == "board":
         assert run is not None
         if json_mode and not arguments.png:
-            with Client(run) as client:
-                status = client.status()
-                _result({"run_id": str(run.run_id), "summary": status, "visuals": client.visuals()})
-                if arguments.watch and status.get("status") not in TERMINAL_STATUSES:
-                    for event in client.events(after_seq=int(status.get("event_seq", 0))):
-                        status = client.status()
-                        _result({"run_id": str(run.run_id), "cursor": event.seq, "summary": status,
-                                 "visuals": client.visuals()})
-                        if status.get("status") in TERMINAL_STATUSES:
-                            break
+            try:
+                with Client(run) as client:
+                    status = client.status()
+                    _result({"run_id": str(run.run_id), "summary": status, "visuals": client.visuals()})
+                    if arguments.watch and status.get("status") not in TERMINAL_STATUSES:
+                        for event in client.events(after_seq=int(status.get("event_seq", 0))):
+                            status = client.status()
+                            _result({"run_id": str(run.run_id), "cursor": event.seq, "summary": status,
+                                     "visuals": client.visuals()})
+                            if status.get("status") in TERMINAL_STATUSES:
+                                break
+            except DaemonNotRunning:
+                snapshot = read_settled_snapshot(run.directory, run.run_id)
+                if snapshot is None:
+                    raise
+                _result({"run_id": str(run.run_id), "summary": snapshot.status, "visuals": snapshot.visuals})
             return int(ExitCode.COMPLETED)
         try:
             from ..tui import board
@@ -872,7 +810,25 @@ def _execute(arguments: argparse.Namespace) -> int:
     )
     with client_ctx as client:
         if operation == "status":
-            _status_result(dict(client.status()), run_id, arguments)
+            try:
+                live_status = dict(client.status())
+            except DaemonNotRunning:
+                if target_url is not None or run is None:
+                    raise
+                snapshot = read_settled_snapshot(run.directory, run.run_id)
+                if snapshot is None:
+                    raise
+                live_status = dict(snapshot.status)
+                from ..proposer_guidance import (
+                    attach_proposer_guidance_fields,
+                    read_run_dir_proposer_guidance,
+                )
+
+                attach_proposer_guidance_fields(
+                    live_status,
+                    sources=[snapshot.receipt, read_run_dir_proposer_guidance(run.directory)],
+                )
+            _status_result(live_status, run_id, arguments)
         elif operation == "slice":
             at_seq = getattr(arguments, "at_seq", None)
             if at_seq is not None and at_seq < 0:

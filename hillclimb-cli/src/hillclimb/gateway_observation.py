@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from email.utils import parsedate_to_datetime
 import logging
 import threading
-import time
+from collections import deque
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote, urlencode
 from weakref import WeakKeyDictionary
@@ -18,26 +16,17 @@ import httpx
 
 from .client import HillclimbError
 from .diagnostics_log import format_diagnostic_fields
+from .gateway_backoff import _CLIENT_ROUTES_LOCK as _CLIENT_ROUTES_LOCK
+from .gateway_backoff import _LOGGER as _LOGGER
+from .gateway_backoff import EndpointRateLimitBackoff as EndpointRateLimitBackoff
+from .gateway_backoff import ObservationRateLimit as ObservationRateLimit
+from .gateway_backoff import _resolve_rate_limit_backoff as _resolve_rate_limit_backoff
 from .tui_model import MAX_EVENT_ENTRIES, parse_lifecycle_state
-
-_LOGGER = logging.getLogger(__name__)
 
 
 def _client_base_url(http: httpx.Client) -> str | None:
     raw = str(getattr(http, "base_url", "") or "").rstrip("/")
     return raw or None
-
-
-def _response_origin_and_path(response: httpx.Response | None) -> tuple[str | None, str | None]:
-    if response is None:
-        return None, None
-    try:
-        req = response.request
-    except RuntimeError:
-        return None, None
-    url = req.url
-    origin = str(url.copy_with(path="", query=None, fragment=None)).rstrip("/")
-    return origin or None, url.path or None
 
 
 def _extract_http_error_detail(response: httpx.Response) -> str:
@@ -71,11 +60,8 @@ _CACHEABLE_OPTIONAL_SUBROUTES: frozenset[str] = frozenset(
 )
 _MAX_EVENTS_PAGES_PER_POLL = 5
 _EVENTS_PAGE_LIMIT = 100
-_RATE_LIMIT_BACKOFF_SCHEDULE_SECONDS: tuple[float, ...] = (5.0, 15.0, 30.0)
 _ENDPOINT_UNSUPPORTED_ROUTES: dict[str, set[str]] = {}
 _CLIENT_UNSUPPORTED_ROUTES: WeakKeyDictionary[httpx.Client, set[str]] = WeakKeyDictionary()
-_CLIENT_RATE_LIMIT_BACKOFFS: WeakKeyDictionary[httpx.Client, EndpointRateLimitBackoff] = WeakKeyDictionary()
-_CLIENT_ROUTES_LOCK = threading.Lock()
 
 
 def normalize_endpoint_key(endpoint_or_url: str | httpx.Client | None) -> str:
@@ -183,134 +169,6 @@ def retain_newer_polled_metrics(
             rows[idx] = {**item, "metric_state": before}
             cached.append(objective_id)
     return ({**current_run, "objectives": rows} if cached else current_run), cached
-
-
-class ObservationRateLimit(HillclimbError):
-    def __init__(
-        self,
-        response: httpx.Response | None = None,
-        *,
-        default_seconds: float = 15.0,
-        retry_after_seconds: float | None = None,
-    ) -> None:
-        if retry_after_seconds is not None:
-            seconds = float(retry_after_seconds)
-        else:
-            delay = response.headers.get("Retry-After", "") if response is not None else ""
-            if delay.isascii() and delay.isdecimal():
-                seconds = float(min(int(delay[:10]), 3600))
-            else:
-                try:
-                    seconds = parsedate_to_datetime(delay).timestamp() - time.time()
-                except (ValueError, OverflowError, OSError):
-                    seconds = float(default_seconds)
-        self.retry_after_seconds = max(1.0, min(seconds, 3600.0))
-        super().__init__(
-            f"Gateway observation rate limited (HTTP 429). Retry after {self.retry_after_seconds:.0f}s."
-        )
-
-
-class EndpointRateLimitBackoff:
-    """Thread-safe per-endpoint HTTP 429 backoff honoring `Retry-After` or bounded 5s->15s->30s."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._retry_at_mono: float = 0.0
-        self._consecutive_429s: int = 0
-
-    def remaining_seconds(self, *, now_mono: float | None = None) -> float:
-        now = now_mono if now_mono is not None else time.monotonic()
-        with self._lock:
-            return max(0.0, self._retry_at_mono - now)
-
-    def record_rate_limit(
-        self,
-        response: httpx.Response,
-        *,
-        now_mono: float | None = None,
-        endpoint: str | None = None,
-        run_id: str | None = None,
-        path: str | None = None,
-    ) -> ObservationRateLimit:
-        now = now_mono if now_mono is not None else time.monotonic()
-        with self._lock:
-            idx = min(self._consecutive_429s, len(_RATE_LIMIT_BACKOFF_SCHEDULE_SECONDS) - 1)
-            default_delay = _RATE_LIMIT_BACKOFF_SCHEDULE_SECONDS[idx]
-            err = ObservationRateLimit(response, default_seconds=default_delay)
-            self._consecutive_429s += 1
-            consecutive = self._consecutive_429s
-            self._retry_at_mono = max(self._retry_at_mono, now + err.retry_after_seconds)
-        if _LOGGER.isEnabledFor(logging.WARNING):
-            resp_origin, resp_path = _response_origin_and_path(response)
-            _LOGGER.warning(
-                format_diagnostic_fields(
-                    "http.rate_limit_backoff",
-                    run_id=run_id,
-                    endpoint=endpoint or resp_origin,
-                    path=path or resp_path,
-                    source="gateway_observation",
-                    code="http_429",
-                    retry_after_seconds=err.retry_after_seconds,
-                    retry_after_header=response.headers.get("Retry-After") or None,
-                    consecutive_429s=consecutive,
-                    reason=(
-                        f"shared HTTP 429 Retry-After backoff activated for "
-                        f"{err.retry_after_seconds:.1f}s (consecutive_429s={consecutive})"
-                    ),
-                )
-            )
-        return err
-
-    def record_delay(
-        self,
-        seconds: float,
-        *,
-        now_mono: float | None = None,
-        endpoint: str | None = None,
-        run_id: str | None = None,
-    ) -> float:
-        now = now_mono if now_mono is not None else time.monotonic()
-        delay = max(1.0, float(seconds))
-        with self._lock:
-            self._consecutive_429s += 1
-            consecutive = self._consecutive_429s
-            self._retry_at_mono = max(self._retry_at_mono, now + delay)
-        if _LOGGER.isEnabledFor(logging.WARNING):
-            _LOGGER.warning(
-                format_diagnostic_fields(
-                    "http.rate_limit_backoff",
-                    run_id=run_id,
-                    endpoint=endpoint,
-                    source="gateway_observation",
-                    code="http_429",
-                    retry_after_seconds=delay,
-                    consecutive_429s=consecutive,
-                    reason=(
-                        f"shared HTTP 429 backoff delay recorded for "
-                        f"{delay:.1f}s (consecutive_429s={consecutive})"
-                    ),
-                )
-            )
-        return delay
-
-    def record_success(self) -> None:
-        with self._lock:
-            self._consecutive_429s = 0
-            self._retry_at_mono = 0.0
-
-
-def _resolve_rate_limit_backoff(
-    http: httpx.Client,
-    rate_limit_backoff: EndpointRateLimitBackoff | None,
-) -> EndpointRateLimitBackoff:
-    if rate_limit_backoff is not None:
-        return rate_limit_backoff
-    with _CLIENT_ROUTES_LOCK:
-        cached = _CLIENT_RATE_LIMIT_BACKOFFS.get(http)
-        if cached is None:
-            cached = EndpointRateLimitBackoff()
-            _CLIENT_RATE_LIMIT_BACKOFFS[http] = cached
-        return cached
 
 
 def _read_closed_result(
@@ -450,6 +308,13 @@ def parse_polled_resource_response(response: httpx.Response) -> tuple[dict[str, 
     return data, "available"
 
 
+_MISSING_ROUTE_PHRASES = (
+    "404 page not found", "no handler for", "no route", "route not found",
+    "path was not found", "path not found", "endpoint does not exist",
+    "endpoint not found", "endpoint not implemented", "cannot get ",
+)
+
+
 def _is_missing_route_404(response: httpx.Response) -> bool:
     """Return True when a 404 indicates an unsupported sub-route rather than a missing run."""
     if response.status_code != 404:
@@ -457,23 +322,21 @@ def _is_missing_route_404(response: httpx.Response) -> bool:
     try:
         body = response.json()
     except ValueError:
-        return True
+        text = response.text.strip().lower()
+        return text == "404 page not found" or any(p in text for p in _MISSING_ROUTE_PHRASES)
     if not isinstance(body, Mapping):
-        return True
-    code = (
-        str(body.get("code") or body.get("error_code") or body.get("type") or "")
-        .rsplit(":", 1)[-1]
-        .strip()
-        .lower()
-    )
-    detail = str(body.get("detail") or body.get("message") or "").strip()
-    if code in {"run_not_found", "notebook_not_found"} or "run not found" in detail.lower() or "notebook not found" in detail.lower():
+        return False
+    err = body.get("error") if isinstance(body.get("error"), Mapping) else {}
+    raw_type = str(body.get("code") or body.get("error_code") or err.get("code") or err.get("error_code") or body.get("type") or "").strip()
+    code = "" if raw_type.lower() == "about:blank" else raw_type.rsplit(":", 1)[-1].rsplit("/", 1)[-1].strip().lower().replace("-", "_")
+    detail = str(body.get("detail") or body.get("message") or err.get("detail") or err.get("message") or "").strip().lower()
+    if code in {"run_not_found", "notebook_not_found"} or "run not found" in detail or "notebook not found" in detail:
         return False
     if code == "route_not_found":
         return True
-    if code in {"", "not_found"} and detail in {"", "Not Found"}:
-        return True
-    return code == ""
+    if code in {"", "not_found"}:
+        return detail in {"", "not found"} or any(p in detail for p in _MISSING_ROUTE_PHRASES)
+    return False
 
 
 def _resolve_unsupported_routes_set(

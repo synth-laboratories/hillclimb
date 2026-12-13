@@ -153,7 +153,7 @@ class OptimizationRequest:
             raise ValueError(
                 f"Unsupported target_kind {self.target_kind!r}; expected one of {sorted(_VALID_TARGET_KINDS)}"
             )
-        get_topology(self.topology)
+        get_topology(self.topology).configured(self.topology_options)
         if self.workers < 1:
             raise ValueError(f"swarm.workers must be >= 1, got {self.workers}")
         if self.steps < 0:
@@ -258,6 +258,11 @@ class OptimizationRequest:
     ) -> OptimizationRequest:
         """Parse standalone request TOML/JSON or `optimizer.toml` with `[autoresearch]`/`[swarm]`."""
         base_dir = source_path.parent if source_path is not None else Path.cwd()
+        raw_exec_ov = raw.get("execution_override")
+        if raw_exec_ov is not None and not isinstance(raw_exec_ov, Mapping):
+            raise ValueError("execution_override must be a mapping")
+        exec_ov = raw_exec_ov if isinstance(raw_exec_ov, Mapping) else {}
+        ov_placement = _section(exec_ov, "sandbox_placement")
         req_sec = raw.get("request") if isinstance(raw.get("request"), Mapping) else {}
         ar_sec = raw.get("autoresearch") if isinstance(raw.get("autoresearch"), Mapping) else {}
         target = raw.get("target") if isinstance(raw.get("target"), Mapping) else {}
@@ -271,8 +276,14 @@ class OptimizationRequest:
         topology = _requested_topology(raw)
         is_single = topology == "single"
 
-        topo_opts = swarm.get("options") if isinstance(swarm.get("options"), Mapping) else (
-            ar_sec.get("options") if isinstance(ar_sec.get("options"), Mapping) else {}
+        topo_opts = (
+            exec_ov.get("controller_options")
+            if isinstance(exec_ov.get("controller_options"), Mapping)
+            else (
+                swarm.get("options")
+                if isinstance(swarm.get("options"), Mapping)
+                else (ar_sec.get("options") if isinstance(ar_sec.get("options"), Mapping) else {})
+            )
         )
 
         # Resolve target kind & details
@@ -322,13 +333,14 @@ class OptimizationRequest:
                 )
             suite = f"cybernetics-rs-{variant}"
 
-        workers = int(swarm.get("workers") or ar_sec.get("workers") or (1 if is_single else 3))
+        workers = int(exec_ov.get("workers") or swarm.get("workers") or ar_sec.get("workers") or (1 if is_single else 3))
         for sec_name, sec in (("", raw), ("swarm", swarm), ("autoresearch", ar_sec), ("stop", stop_sec), ("budget", budget)):
             reject_rounds(sec, sec_name)  # RemovedKnobError is a ValueError
             reject_plateau_rounds(sec, sec_name)
 
         raw_pool = (
-            models_sec.get("pool")
+            exec_ov.get("model_pool")
+            or models_sec.get("pool")
             or models_sec.get("models")
             or ar_sec.get("models")
             or raw.get("models")
@@ -343,7 +355,8 @@ class OptimizationRequest:
             pool = DEFAULT_MODEL_POOL
 
         effort = str(
-            models_sec.get("effort")
+            exec_ov.get("reasoning_effort")
+            or models_sec.get("effort")
             or proposer_sec.get("effort")
             or ar_sec.get("effort")
             or raw.get("effort")
@@ -353,7 +366,8 @@ class OptimizationRequest:
         default_timeout = 900 if is_single else 300
         default_cost = 5.0 if is_single else 10.0
         agent_timeout_sec = int(
-            budget.get("agent_timeout_sec")
+            exec_ov.get("agent_timeout_seconds")
+            or budget.get("agent_timeout_sec")
             or ar_sec.get("agent_timeout_sec")
             or target.get("timeout_seconds")
             or default_timeout
@@ -386,20 +400,23 @@ class OptimizationRequest:
             or "modal"
         ).strip().lower()
         sandbox_topology = str(
-            sandbox.get("topology")
+            ov_placement.get("topology")
+            or sandbox.get("topology")
             or ar_sec.get("sandbox_topology")
             or raw.get("sandbox_topology")
             or "isolated"
         ).strip().lower()
         default_scope = "worker" if sandbox_topology == "isolated" else "run"
         sandbox_lease_scope = str(
-            sandbox.get("lease_scope")
+            ov_placement.get("lease_scope")
+            or sandbox.get("lease_scope")
             or ar_sec.get("sandbox_lease_scope")
             or raw.get("sandbox_lease_scope")
             or default_scope
         ).strip().lower()
         sandbox_batch_size = int(
-            sandbox.get("batch_size")
+            ov_placement.get("batch_size")
+            or sandbox.get("batch_size")
             or ar_sec.get("sandbox_batch_size")
             or raw.get("sandbox_batch_size")
             or (4 if sandbox_topology == "batch" else 1)
@@ -462,16 +479,19 @@ def _section(raw: Mapping[str, Any], name: str) -> Mapping[str, Any]:
 
 
 def _requested_topology(raw: Mapping[str, Any]) -> str:
+    exec_ov = _section(raw, "execution_override")
     req_sec, ar_sec, swarm = _section(raw, "request"), _section(raw, "autoresearch"), _section(raw, "swarm")
     algo_raw = str(
-        raw.get("algorithm")
+        exec_ov.get("algorithm")
+        or raw.get("algorithm")
         or raw.get("algorithm_id")
         or req_sec.get("algorithm")
         or ar_sec.get("algorithm")
         or ""
     ).strip().lower()
     raw_topology = str(
-        swarm.get("topology")
+        exec_ov.get("topology")
+        or swarm.get("topology")
         or ar_sec.get("topology")
         or req_sec.get("topology")
         or raw.get("topology")

@@ -82,6 +82,7 @@ def _run_direct_target(
     resolved_daemon: str,
     loopback: bool,
     on_event: Optional[Callable[[Mapping[str, object]], None]],
+    proposer_guidance: Optional[Any] = None,
 ) -> OptimizationResult:
     train_ids, val_ids, final_ids = _resolve_target_splits(target, train, val, heldout)
     model_route = opt_cfg.policy.model or opt_cfg.proposer.model or "default"
@@ -124,6 +125,14 @@ def _run_direct_target(
         minibatch=effective_minibatch,
         callback_only=False,
     )
+    if proposer_guidance is not None:
+        from ..proposer_guidance import normalize_proposer_guidance
+
+        pg_spec = normalize_proposer_guidance(
+            proposer_guidance, allowed_levers=list(prompt_levers) or None
+        )
+        if pg_spec is not None:
+            search_options["proposer_guidance"] = pg_spec.to_dict()
 
     with ExitStack() as stack:
         resolved_origin, resolved_auth_env = resolve_proposer_endpoint(

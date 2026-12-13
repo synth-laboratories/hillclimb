@@ -58,12 +58,15 @@ class TemperBoxEvaluator(StrEnum):
 
 
 class TemperBoxInDoubtError(HillclimbError):
-    """Raised on upstream HTTP timeout when mutation outcome is in doubt."""
+    """The upstream gateway may have mutated state without a verifiable receipt."""
 
     def __init__(self, *, operation: str, url: str, box_id: Optional[str] = None, run_id: Optional[str] = None, detail: Optional[str] = None) -> None:
         self.operation, self.url, self.box_id, self.run_id, self.in_doubt = operation, url, box_id, run_id, True
         scope = ", ".join(p for p in (f"box_id={box_id}" if box_id else "", f"run_id={run_id}" if run_id else "") if p)
-        super().__init__(f"temper_box_in_doubt: {operation} timed out at {url}{f' ({scope})' if scope else ''}; outcome is in_doubt{f': {detail}' if detail else ''}")
+        super().__init__(
+            f"temper_box_in_doubt: {operation} at {url}{f' ({scope})' if scope else ''}"
+            f"; outcome is in_doubt{f': {detail}' if detail else ''}"
+        )
 
 
 class TemperBoxUnsupportedError(HillclimbError):
@@ -320,7 +323,28 @@ class HttpTemperBoxRepository:
         ok = owner_kind.value if isinstance(owner_kind, StrEnum) else str(owner_kind)
         ak = actor_kind.value if isinstance(actor_kind, StrEnum) else (str(actor_kind) if actor_kind is not None else ok)
         body = {"template": template, "owner_kind": ok, "owner_id": owner_id, "actor_kind": ak, "actor_id": actor_id or owner_id, **({"run_id": run_id} if run_id is not None else {}), **self._mutable(title, params, actions, cooldown_seconds, max_fires)}
-        return self._request("POST", "/v1/temper-boxes", operation="POST /v1/temper-boxes", json_body=body, run_id=run_id)
+        path = "/v1/temper-boxes"
+        operation = f"POST {path}"
+        try:
+            receipt = self._request("POST", path, operation=operation, json_body=body, run_id=run_id)
+        except TemperBoxHttpError as error:
+            if error.code != "invalid_json":
+                raise
+            raise TemperBoxInDoubtError(
+                operation=operation, url=f"{self._base_url}{path}", run_id=run_id,
+                detail="Gateway returned an unreadable creation receipt",
+            ) from error
+        box_id = receipt.get("box_id")
+        revision = receipt.get("revision")
+        if (
+            not isinstance(box_id, str) or not box_id.strip()
+            or type(revision) is not int or revision < 1 or receipt.get("run_id") != run_id
+        ):
+            raise TemperBoxInDoubtError(
+                operation=operation, url=f"{self._base_url}{path}", run_id=run_id,
+                detail="Gateway returned an invalid creation receipt",
+            )
+        return receipt
 
     def update_box(self, box_id: str, *, expected_revision: int, actor_kind: OwnerKind | str = OwnerKind.PI_AGENT, actor_id: str = "pi", title: Optional[str] = None, params: Optional[Mapping[str, Any]] = None, actions: Optional[Sequence[str]] = None, cooldown_seconds: Optional[int] = None, max_fires: Any = _UNSET, phase: Optional[BoxPhase | str] = None, reset: bool = False) -> dict[str, Any]:
         ak = actor_kind.value if isinstance(actor_kind, StrEnum) else str(actor_kind)

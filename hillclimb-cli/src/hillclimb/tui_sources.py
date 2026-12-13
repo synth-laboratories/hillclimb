@@ -10,21 +10,24 @@ Cloud Swarms (SynthV1RunSource) plugs into the same RunSource Protocol and Fleet
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
 import json
 import os
 import re
-from pathlib import Path
+import stat
 import time
-import tomllib
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, runtime_checkable
-from urllib.parse import urlparse
 from uuid import UUID
 
 from .client import Client, Command, HillclimbError, Run
 from .launcher import OptimizerType
 from .tui_model import (
+    MAX_EVENT_ENTRIES,
+    MAX_OUTPUT_PREVIEW_BYTES,
+    MAX_RESEARCH_LOG_NODES,
+    MAX_RUN_LIST_ITEMS,
     BudgetSnapshot,
     CloudAuthState,
     CommandReceipt,
@@ -32,20 +35,13 @@ from .tui_model import (
     EventEntry,
     FieldAvailability,
     FleetSnapshot,
-    MAX_EVENT_ENTRIES,
-    MAX_OUTPUT_PREVIEW_BYTES,
-    MAX_RESEARCH_LOG_NODES,
-    MAX_RUN_LIST_ITEMS,
     OutputArtifact,
-    QualifiedCursor,
     QualifiedRunId,
     ResearchLogNode,
-    RunLifecycleState,
     RunObservation,
     RunOrigin,
     RunSource,
     RunSummary,
-    SourceCapabilities,
     SourceHealthSnapshot,
     SourceKind,
     SourceProfile,
@@ -54,11 +50,24 @@ from .tui_model import (
     optional_non_negative_int,
     parse_lifecycle_state,
     parse_optimizer_type_strict,
-    parse_source_kind,
+)
+from .tui_source_profiles import default_source_profiles as default_source_profiles
+from .tui_source_profiles import (
+    default_sources_config_path as default_sources_config_path,
+)
+from .tui_source_profiles import load_source_profiles as load_source_profiles
+from .tui_source_profiles import merge_source_profiles as merge_source_profiles
+from .tui_source_profiles import (
+    resolve_profile_auth_token as resolve_profile_auth_token,
 )
 
 if TYPE_CHECKING:
-    from .tui.stream_protocol import CursorDisposition, ResyncRequired, SseFrame, StreamCursor
+    from .tui.stream_protocol import (
+        CursorDisposition,
+        ResyncRequired,
+        SseFrame,
+        StreamCursor,
+    )
 
 
 __all__ = [
@@ -213,6 +222,8 @@ def read_research_log_page(
     log_path = run_directory / "research_log.jsonl"
     if not log_path.is_file():
         return ResearchLogPage((), (), FieldAvailability.UNAVAILABLE, None)
+    from .autoresearch.target_types import TargetEvalStatus, public_callback_rejection_reason
+
     nodes: list[ResearchLogNode] = []
     node_lines: list[int] = []
     next_line: Optional[int] = None
@@ -239,11 +250,19 @@ def read_research_log_page(
                     field_name="research_log.score",
                 )
                 delta = optional_finite_float(entry.get("delta"), field_name="research_log.delta")
+                runtime_meta = (
+                    entry.get("meta") if entry.get("schema") == "hillclimb.research_log.v2" else None
+                )
+                runtime_status = runtime_meta.get("status") if isinstance(runtime_meta, Mapping) else None
+                status = str(entry.get("outcome") or entry.get("status") or runtime_status or "")
+                reason = None
+                if status == TargetEvalStatus.REJECTED and isinstance(runtime_meta, Mapping):
+                    reason = public_callback_rejection_reason(runtime_meta.get("rejection_reason"))
                 nodes.append(
                     ResearchLogNode(
                         entry_id=str(entry.get("entry_id") or entry.get("id") or f"e-{idx + 1}"),
                         parent_id=str(entry["parent_id"]) if entry.get("parent_id") else None,
-                        kind=str(entry.get("kind") or entry.get("entry_type") or "note"),
+                        kind=str(entry.get("kind") or entry.get("entry_type") or entry.get("category") or "note"),
                         title=str(
                             entry.get("title")
                             or entry.get("hypothesis")
@@ -253,8 +272,9 @@ def read_research_log_page(
                         )[:160],
                         score=score,
                         delta=delta,
-                        status=str(entry.get("outcome") or entry.get("status") or ""),
+                        status=status,
                         worker_id=str(entry["worker_id"]) if entry.get("worker_id") else None,
+                        rejection_reason=reason,
                     )
                 )
                 node_lines.append(idx + 1)
@@ -409,6 +429,7 @@ def parse_local_observation(
         epoch=epoch,
         budget=budget,
         dev_score=dev_score,
+        seed_score=optional_finite_float(status.get("seed_score"), field_name="seed_score"),
         heldout_score=heldout_score,
         rollouts_completed=optional_non_negative_int(
             metrics.get("rollouts_completed"), field_name="rollouts_completed"
@@ -545,15 +566,87 @@ class LocalUdsRunSource:
             self._client.close()
 
 
+def read_local_snapshot_document(directory: Path) -> tuple[dict[str, Any], bool]:
+    """Read the status or recognized terminal receipt before interpreting measurements."""
+    status_path = directory / "status.json"
+    try:
+        document = json.loads(status_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if status_path.is_symlink():
+            raise
+    else:
+        if not isinstance(document, dict):
+            raise ValueError("status.json must contain an object")
+        return document, False
+
+    from .sdk.receipt import RUN_RECEIPT_SCHEMA_V2
+
+    receipt_path = directory / "receipt.json"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(receipt_path, flags), "r", encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("receipt.json must be a regular file")
+        receipt = json.load(stream)
+    if not isinstance(receipt, dict) or receipt.get("schema_version") != RUN_RECEIPT_SCHEMA_V2:
+        raise ValueError("receipt.json must contain a v2 run receipt")
+    if not parse_lifecycle_state(receipt.get("status")).is_terminal:
+        raise ValueError("receipt.json must describe a terminal run")
+    return receipt, True
+
+
+def read_local_snapshot_status(directory: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Project measurements only after identifying the snapshot's evidence source."""
+    receipt, from_receipt = read_local_snapshot_document(directory)
+    if not from_receipt:
+        return receipt, None
+    raw_id = receipt.get("run_id")
+    if not isinstance(raw_id, str):
+        raise ValueError("receipt.json is missing its run UUID")
+    run_id = UUID(raw_id)
+    state = parse_lifecycle_state(receipt.get("status"))
+    algorithm = receipt.get("algorithm")
+    if not isinstance(algorithm, str) or not algorithm.strip():
+        raise ValueError("receipt.json is missing its algorithm")
+    optimizer = parse_optimizer_type_strict(receipt.get("optimizer_type"), algorithm_id=algorithm)
+    if optimizer not in (OptimizerType.AUTORESEARCH, OptimizerType.SPECIALTY):
+        raise ValueError("receipt.json has an unsupported optimizer type")
+
+    spend = receipt.get("spent_usd_micros")
+    if not isinstance(spend, dict):
+        raise ValueError("receipt.json is missing its spend measurement")
+    if spend.get("state") == "measured":
+        micros = spend.get("value")
+        if type(micros) is not int or not 0 <= micros <= 2**64 - 1:
+            raise ValueError("receipt.json has an invalid measured spend")
+    elif spend.get("state") == "unavailable" and spend.get("reason_code"):
+        micros = None
+    else:
+        raise ValueError("receipt.json has an invalid spend state")
+    return {
+        "run_id": str(run_id),
+        "status": state.value,
+        "algorithm_id": algorithm,
+        "optimizer_type": optimizer.value,
+        "seed_score": optional_finite_float(receipt.get("seed_score"), field_name="seed_score"),
+        "spent_micros": micros,
+    }, {
+        "dev": optional_finite_float(receipt.get("best_score"), field_name="best_score"),
+        "heldout": optional_finite_float(receipt.get("heldout_score"), field_name="heldout_score"),
+        "spent_usd": _micros_to_usd(micros),
+    }
+
+
+class SnapshotRunMismatch(ValueError):
+    """Persisted run identity differs from the requested run."""
+
+
 class LocalSnapshotRunSource:
     """Read-only RunSource for completed or detached local runs persisted on disk."""
 
-    def __init__(self, run_directory: Path) -> None:
+    def __init__(self, run_directory: Path, *, expected_run_id: UUID | None = None) -> None:
         self._directory = run_directory
-        self._status_path = run_directory / "status.json"
-        if not self._status_path.is_file():
-            raise FileNotFoundError(f"Missing status.json in {run_directory}")
-        initial = json.loads(self._status_path.read_text(encoding="utf-8"))
+        self._expected_run_id = expected_run_id
+        initial, _ = self._read_status()
         self._run_id = str(initial.get("run_id") or run_directory.name)
         alg = str(initial.get("algorithm_id") or "")
         opt_type = parse_optimizer_type_strict(initial.get("optimizer_type"), algorithm_id=alg)
@@ -562,6 +655,15 @@ class LocalSnapshotRunSource:
             if opt_type is OptimizerType.AUTORESEARCH
             else RunOrigin.LOCAL_DAEMON
         )
+
+    def _read_status(self) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        status, receipt_metrics = read_local_snapshot_status(self._directory)
+        expected = self._expected_run_id
+        if expected is None and receipt_metrics is not None:
+            expected = UUID(self._directory.name)
+        if expected is not None and UUID(str(status.get("run_id"))) != expected:
+            raise SnapshotRunMismatch("Run snapshot belongs to a different run")
+        return status, receipt_metrics
 
     @property
     def run_id(self) -> str:
@@ -577,7 +679,7 @@ class LocalSnapshotRunSource:
 
     def observe(self, *, timeout_seconds: float = 5.0) -> RunObservation:
         del timeout_seconds
-        status = json.loads(self._status_path.read_text(encoding="utf-8"))
+        status, receipt_metrics = self._read_status()
         status.setdefault("directory", str(self._directory))
         visuals: dict[str, Any] = {}
         visuals_dir = self._directory / "visuals"
@@ -590,6 +692,18 @@ class LocalSnapshotRunSource:
                     visuals[name] = {}
             else:
                 visuals[name] = {}
+        if receipt_metrics is not None:
+            core = visuals["core"] if isinstance(visuals["core"], dict) else {}
+            metrics = core.get("summary_metrics")
+            state_rail = core.get("state_rail")
+            core["summary_metrics"] = {**(metrics if isinstance(metrics, dict) else {}), **receipt_metrics}
+            core["state_rail"] = {
+                **(state_rail if isinstance(state_rail, dict) else {}),
+                "current": status["status"],
+            }
+            visuals["core"] = core
+            if isinstance(visuals["algo"], dict):
+                visuals["algo"].pop("incumbent_reward", None)
         return parse_local_observation(
             status,
             visuals,
@@ -688,7 +802,7 @@ class LocalFleetDirectory:
             except (HillclimbError, ValueError, OSError):
                 continue
 
-        # 2. Recent on-disk local runs (.hillclimb/runs/*/status.json)
+        # 2. Recent on-disk local runs with a status snapshot or terminal receipt
         if not live_only:
             root = self._default_runs_root()
             if root.is_dir():
@@ -706,14 +820,11 @@ class LocalFleetDirectory:
                         break
                     if not entry.is_dir():
                         continue
-                    status_file = entry / "status.json"
-                    if not status_file.is_file():
-                        continue
                     try:
-                        status = json.loads(status_file.read_text(encoding="utf-8"))
-                        if not isinstance(status, Mapping):
-                            continue
+                        status, receipt_metrics = read_local_snapshot_status(entry)
                         run_id = str(status.get("run_id") or entry.name)
+                        if receipt_metrics is not None and UUID(entry.name) != UUID(run_id):
+                            continue
                         if run_id in by_id:
                             continue
                         alg = str(status.get("algorithm_id") or "")
@@ -737,6 +848,7 @@ class LocalFleetDirectory:
                             state=state,
                             spent_usd=_micros_to_usd(status.get("spent_micros")),
                             cap_usd=_micros_to_usd(status.get("cap_micros")),
+                            best_score=receipt_metrics["dev"] if receipt_metrics is not None else None,
                             directory=entry,
                             socket_path=sock if sock.exists() else None,
                             algorithm_version=status.get("algorithm_version") if isinstance(status.get("algorithm_version"), str) else None,
@@ -772,183 +884,7 @@ class LocalFleetDirectory:
         raise HillclimbError(f"Run {summary.run_id} has neither a live socket nor a local directory")
 
 
-_FORBIDDEN_SECRET_KEYS: frozenset[str] = frozenset(
-    {"auth_token", "api_key", "token", "secret", "password", "bearer_token", "access_token"}
-)
-
-
-def _is_loopback_endpoint(url: Optional[str]) -> bool:
-    if not url:
-        return True
-    host = (urlparse(url).hostname or "").strip().lower()
-    return host in {"127.0.0.1", "localhost", "::1"}
-
-
-def default_sources_config_path() -> Path:
-    """Return the default path to `sources.toml` under `HILLCLIMB_HOME` (or `~/.hillclimb`)."""
-    home = Path(os.environ.get("HILLCLIMB_HOME", Path.home() / ".hillclimb"))
-    return home / "sources.toml"
-
-
-def default_source_profiles(
-    *,
-    local_endpoint: Optional[str] = None,
-    cloud_endpoint: Optional[str] = None,
-    cloud_auth_token_env: str = "SYNTH_API_KEY",
-    include_cloud: bool = False,
-) -> tuple[SourceProfile, ...]:
-    """Build built-in default local (and optional cloud) `SourceProfile` entries."""
-    profiles: list[SourceProfile] = [
-        SourceProfile(
-            name="local",
-            kind=SourceKind.LOCAL,
-            endpoint=local_endpoint,
-            capabilities=SourceCapabilities(streaming=True, artifacts=True, controls=True),
-        )
-    ]
-    if include_cloud or cloud_endpoint is not None:
-        profiles.append(
-            SourceProfile(
-                name="cloud",
-                kind=SourceKind.CLOUD,
-                endpoint=cloud_endpoint or "https://api.usesynth.ai",
-                auth_token_env=cloud_auth_token_env,
-                capabilities=SourceCapabilities(streaming=True, artifacts=True, controls=True),
-            )
-        )
-    return tuple(profiles)
-
-
-def _parse_capabilities_table(raw: object, *, profile_name: str) -> SourceCapabilities:
-    if raw is None:
-        return SourceCapabilities()
-    if not isinstance(raw, Mapping):
-        raise ValueError(
-            f"Source profile {profile_name!r} capabilities must be a table, got {type(raw).__name__}"
-        )
-    unknown = set(raw.keys()) - {"streaming", "artifacts", "controls"}
-    if unknown:
-        raise ValueError(
-            f"Source profile {profile_name!r} has unknown capabilities keys: {sorted(unknown)}"
-        )
-    return SourceCapabilities(
-        streaming=raw.get("streaming", True),
-        artifacts=raw.get("artifacts", True),
-        controls=raw.get("controls", True),
-    )
-
-
-def load_source_profiles(
-    path: Optional[Path] = None,
-    *,
-    required: bool = False,
-) -> tuple[SourceProfile, ...]:
-    """Load named `SourceProfile` definitions from `sources.toml` without ever accepting raw secrets."""
-    target = path if path is not None else default_sources_config_path()
-    if not target.is_file():
-        if required:
-            raise FileNotFoundError(f"Missing sources config: {target}")
-        return ()
-    doc = tomllib.loads(target.read_text(encoding="utf-8"))
-    if not isinstance(doc, Mapping):
-        raise ValueError(f"Invalid sources config in {target}: expected TOML table")
-    raw_sources = doc.get("sources")
-    if raw_sources is None:
-        raw_sources = doc.get("profiles")
-    if raw_sources is None:
-        return ()
-    if not isinstance(raw_sources, Mapping):
-        raise ValueError(f"Invalid [sources] section in {target}: expected table of named profiles")
-
-    loaded: list[SourceProfile] = []
-    for name, entry in raw_sources.items():
-        if not isinstance(entry, Mapping):
-            raise ValueError(
-                f"Source profile {name!r} in {target} must be a table, got {type(entry).__name__}"
-            )
-        forbidden = _FORBIDDEN_SECRET_KEYS.intersection(entry.keys())
-        if forbidden:
-            raise ValueError(
-                f"Source profile {name!r} in {target} contains raw secret key(s) "
-                f"{sorted(forbidden)}; use auth_token_env instead"
-            )
-        kind = parse_source_kind(entry.get("kind"))
-        endpoint_raw = entry.get("endpoint")
-        if endpoint_raw is not None and not isinstance(endpoint_raw, str):
-            raise ValueError(f"Source profile {name!r} endpoint must be a string")
-        auth_env_raw = entry.get("auth_token_env")
-        if auth_env_raw is not None and not isinstance(auth_env_raw, str):
-            raise ValueError(f"Source profile {name!r} auth_token_env must be a string")
-        account_raw = entry.get("account_scope")
-        if account_raw is not None and not isinstance(account_raw, str):
-            raise ValueError(f"Source profile {name!r} account_scope must be a string")
-        caps = _parse_capabilities_table(entry.get("capabilities"), profile_name=str(name))
-        loaded.append(
-            SourceProfile(
-                name=str(name),
-                kind=kind,
-                endpoint=endpoint_raw,
-                auth_token_env=auth_env_raw,
-                capabilities=caps,
-                account_scope=account_raw,
-                timeout_seconds=entry.get("timeout_seconds", 5.0),
-                enabled=entry.get("enabled", True),
-            )
-        )
-    return tuple(loaded)
-
-
-def merge_source_profiles(*groups: Iterable[SourceProfile]) -> tuple[SourceProfile, ...]:
-    """Merge profile groups in precedence order; later profiles override earlier ones by name."""
-    merged: dict[str, SourceProfile] = {}
-    for group in groups:
-        for profile in group:
-            if not isinstance(profile, SourceProfile):
-                raise ValueError(
-                    f"Expected SourceProfile, got {type(profile).__name__}"
-                )
-            merged[profile.name] = profile
-    return tuple(merged.values())
-
-
 SourceCredentialResolver = Callable[[SourceProfile], Optional[str]]
-
-
-def resolve_profile_auth_token(
-    profile: SourceProfile,
-    *,
-    environ: Optional[Mapping[str, str]] = None,
-) -> Optional[str]:
-    """Resolve bearer token for `profile` on demand; never stores or prints raw secrets."""
-    env = environ if environ is not None else os.environ
-    env_name = profile.auth_token_env
-    if env_name is None and profile.kind is SourceKind.CLOUD:
-        env_name = "SYNTH_API_KEY"
-
-    if env_name is not None:
-        raw_val = env.get(env_name, "")
-        if isinstance(raw_val, str) and raw_val.strip():
-            return raw_val.strip()
-        if environ is None and env_name in {"SYNTH_API_KEY", "SHOAL_API_KEY"}:
-            try:
-                from . import provider_auth
-
-                cred = provider_auth.resolve_key(env_name)
-                if cred is not None and cred.key:
-                    return cred.key
-            except ValueError:
-                pass
-
-    if (
-        profile.kind in {SourceKind.CLOUD, SourceKind.SELF_HOSTED}
-        and not _is_loopback_endpoint(profile.endpoint)
-    ):
-        hint = env_name or "auth_token_env"
-        raise HillclimbError(
-            f"Missing credential for source profile {profile.name!r} "
-            f"({profile.kind.value}); set {hint}"
-        )
-    return None
 
 
 def find_fleet_run(runs: Iterable[RunSummary], reference: str, *, allow_suffix: bool = True) -> RunSummary | None:

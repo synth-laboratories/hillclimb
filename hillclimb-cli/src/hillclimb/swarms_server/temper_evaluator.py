@@ -2,30 +2,31 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import math
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import hashlib
-import json
-import math
-import time
 from typing import Any, Optional
 
 from ..domain.run_projection import is_excluded_accepted_log_status
 from ..temper_boxes import (
     BoxPhase,
     NotifyUserIntent,
-    OwnerKind,
     TemperBoxValidationError,
     WakeAgentIntent,
     step_temper_box,
 )
 from .store import SwarmsStore
-from .temper_boxes_store import (
-    BoxNotFoundError,
-    RevisionConflictError,
+from .temper_boxes_store import BoxNotFoundError, RevisionConflictError, TemperBoxStore
+from .temper_firing import (
+    ROUTE_OPERATOR_EVENT_STREAM,
+    ROUTE_RUN_INBOX,
     TemperBoxFiring,
-    TemperBoxStore,
+    compute_firing_id,
+    resolve_wake_route,
 )
 from .wire import utc_now_rfc3339
 
@@ -39,8 +40,7 @@ __all__ = [
     "resolve_wake_route",
 ]
 
-ROUTE_RUN_INBOX = "run_inbox"
-ROUTE_OPERATOR_EVENT_STREAM = "operator_event_stream"
+_LOGGER = logging.getLogger(__name__)
 _STOP_STATES = frozenset({"completed", "partial", "failed", "cancelled", "in_doubt"})
 
 
@@ -52,19 +52,7 @@ class TemperBoxEvaluationResult:
     evaluated_count: int
     firings: tuple[TemperBoxFiring, ...] = ()
     paused_box_ids: tuple[str, ...] = ()
-
-
-def compute_firing_id(box_id: str, trigger_event_id: str) -> str:
-    """Return a deterministic firing ID for `(box_id, trigger_event_id)`."""
-    digest = hashlib.sha256(f"{box_id}:{trigger_event_id}".encode("utf-8")).hexdigest()[:22]
-    return f"fir_{digest}"
-
-
-def resolve_wake_route(recipient_kind: OwnerKind) -> str:
-    """Resolve the authorized wake delivery route for a Temper Box recipient."""
-    if recipient_kind is OwnerKind.AR_WORKER:
-        return ROUTE_RUN_INBOX
-    return ROUTE_OPERATOR_EVENT_STREAM
+    observation_unavailable: bool = False
 
 
 def _parse_iso_dt(raw: Any) -> Optional[datetime]:
@@ -236,17 +224,20 @@ def evaluate_run_temper_boxes(
     box_store: TemperBoxStore,
     run_id: str,
     emit_event: Callable[..., Any],
-    deliver_inbox_wake: Optional[Callable[..., Any]] = None,
     trigger_event_id: Optional[str] = None,
     now_epoch_s: Optional[float] = None,
 ) -> TemperBoxEvaluationResult:
-    """Evaluate all Temper Boxes bound to `run_id`, persist durable firings, and route wakes."""
+    """Evaluate run-bound Temper Boxes and commit firings for gateway delivery."""
     boxes = box_store.list_boxes(run_id=run_id)
     if not boxes:
         return TemperBoxEvaluationResult(run_id=run_id, evaluated_count=0)
 
     now_s = time.time() if now_epoch_s is None else float(now_epoch_s)
-    built = build_gateway_observation(store, run_id, now_epoch_s=now_s)
+    try:
+        built = build_gateway_observation(store, run_id, now_epoch_s=now_s)
+    except (ValueError, RecursionError):
+        _LOGGER.warning("Could not read Temper Box observation for %s", run_id)
+        return TemperBoxEvaluationResult(run_id=run_id, evaluated_count=0, observation_unavailable=True)
     if built is None:
         return TemperBoxEvaluationResult(run_id=run_id, evaluated_count=0)
     obs, latest_event_id = built
@@ -356,7 +347,7 @@ def evaluate_run_temper_boxes(
             created_at=utc_now_rfc3339(),
         )
         try:
-            updated, committed = box_store.commit_step_with_firing(
+            _, committed = box_store.commit_step_with_firing(
                 box.box_id,
                 expected_revision=box.revision,
                 next_box=next_box,
@@ -370,37 +361,6 @@ def evaluate_run_temper_boxes(
             continue
 
         firings_out.append(firing)
-        emit_event(
-            run_id,
-            kind="temper_box.fired",
-            original_kind="temper_box.fired",
-            payload={
-                "firing_id": firing.firing_id,
-                "trigger_event_id": firing.trigger_event_id,
-                "receipt_id": receipt.receipt_id,
-                "box_id": updated.box_id,
-                "template": updated.template,
-                "title": updated.title,
-                "revision": updated.revision,
-                "phase": updated.phase.value,
-                "fire_count": updated.fire_count,
-                "recipient_kind": firing.recipient_kind.value,
-                "recipient_id": firing.recipient_id,
-                "route": firing.route,
-                "summary": receipt.summary,
-                "intents": list(receipt.intents),
-                "output": dict(receipt.output),
-                "fired_at": receipt.fired_at_epoch_s,
-                "box": updated.to_dict(),
-            },
-        )
-        if (
-            route == ROUTE_RUN_INBOX
-            and wake_intent is not None
-            and updated.run_id == run_id
-            and deliver_inbox_wake is not None
-        ):
-            deliver_inbox_wake(run_id, firing=firing, wake=wake_intent)
 
     return TemperBoxEvaluationResult(
         run_id=run_id,

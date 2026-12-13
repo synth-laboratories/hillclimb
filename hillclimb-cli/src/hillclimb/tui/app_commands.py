@@ -14,7 +14,7 @@ from ..tui_sources import (
     source_run_reference,
 )
 from ..tui_synth_v1 import SynthV1FleetDirectory, SynthV1RunSource
-from .app_operator_streams import open_stream_panel, reload_temper_panel
+from .app_operator_streams import open_preferred_stream_panel, reload_temper_panel
 from . import codex_session as _codex_session
 from .app_agent_turn import (
     force_queued_message as _force_queued_message_impl,
@@ -153,7 +153,10 @@ async def respond(
         if permission_parts[1].startswith("stream "):
             panel_id = line.split(maxsplit=2)[2].strip()
             try:
-                await asyncio.to_thread(open_stream_panel, ctx, panel_id, "embedded", None)
+                result = await asyncio.to_thread(open_preferred_stream_panel, ctx, panel_id)
+                if result["surface"] == "rex":
+                    action = "Reused" if result.get("reused") else "Opened"
+                    ctx.append("Operator", f"{action} {result['panel_id']} in a Rex split.")
             except (ValueError, OSError, HillclimbError) as error:
                 ctx.append("Operator", str(error))
             return

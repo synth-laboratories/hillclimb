@@ -9,15 +9,16 @@ Pure projection helpers (zero I/O) designed per SynthStyle:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
 import logging
 import re
 import threading
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
 from .diagnostics_log import format_diagnostic_fields
+from .problem_text import sanitize_problem_text as sanitize_problem_text
 
 if TYPE_CHECKING:
     from .tui_model import EventEntry
@@ -47,12 +48,6 @@ _LOGGER = logging.getLogger(__name__)
 _DIAGNOSTIC_LOG_LOCK = threading.Lock()
 _LOGGED_DIAGNOSTIC_KEYS: dict[tuple[Any, ...], None] = {}
 _TASK_BLOCKER_CODES = frozenset({"worker_give_up", "task_worker_failed"})
-
-_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-_WHITESPACE_RE = re.compile(r"\s+")
 _CALL_ID_RE = re.compile(r"\b(?:call_id|operation_id|op_id)\s*[:=]?\s*([A-Za-z0-9._:-]{4,})")
 _EFFECT_CERTAINTY_RE = re.compile(r"\beffect_certainty\s*=\s*([a-z0-9_:-]{2,64})", re.IGNORECASE)
 
@@ -73,26 +68,6 @@ _OUTPUT_PUBLISH_TOKENS = (
     "output_publish",
     "publish_output",
 )
-
-
-def sanitize_problem_text(raw: object, *, max_chars: Optional[int] = None) -> str:
-    """Strip terminal escapes and control characters, collapse multiline text; preserve full text unless `max_chars` is set."""
-    if not isinstance(raw, str) or not raw:
-        return ""
-    cleaned = _ANSI_OSC_RE.sub("", raw)
-    cleaned = _ANSI_CSI_RE.sub("", cleaned)
-    cleaned = _ANSI_ESC_RE.sub("", cleaned)
-    cleaned = _CONTROL_CHAR_RE.sub(" ", cleaned)
-    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
-    if max_chars is None:
-        return cleaned
-    if max_chars <= 0:
-        return ""
-    if len(cleaned) <= max_chars:
-        return cleaned
-    if max_chars == 1:
-        return "…"
-    return cleaned[: max_chars - 1].rstrip() + "…"
 
 
 def _clean_opt_str(raw: object) -> Optional[str]:

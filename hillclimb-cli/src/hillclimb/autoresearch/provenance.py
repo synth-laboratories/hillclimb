@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from .controller_target import sha256_file
+from .ledger import sandbox_usage_count, sandbox_usage_unmeasured
 from .research_log import ArtifactRef, Measurement, ResearchLogTree
+from .topologies.lane_diversity import AR_SEMANTICS_V1
 
 __all__ = [
     "append_actor_research_entries",
@@ -17,7 +19,40 @@ __all__ = [
     "record_slot_model_usage",
     "resolve_run_accounting",
     "restore_checkpoint_state",
+    "sandbox_provider_uses_sandbox",
 ]
+
+_NON_METERED_SANDBOX_PROVIDERS = frozenset({"", "local", "loopback", "none", "docker"})
+_NON_SANDBOX_TARGET_KINDS = frozenset({"callback", "workspace", "container"})
+
+
+def _normalize_sandbox_provider_name(provider: object) -> str:
+    if not isinstance(provider, str):
+        return ""
+    head = provider.strip().lower()
+    for sep in ("(", ":"):
+        if sep in head:
+            head = head.split(sep, 1)[0].strip()
+    return head.split(None, 1)[0] if head else ""
+
+
+def sandbox_provider_uses_sandbox(
+    provider: object,
+    *,
+    loopback: bool = False,
+    target_kind: str | None = None,
+) -> bool:
+    """Return True when execution runs inside a metered external sandbox backend.
+
+    Local/loopback targets and zero-rate local Docker (`docker`) are not metered
+    remote sandboxes; paid cloud sandboxes (`modal`, `daytona`, `e2b`, `boat`) and
+    any unrecognized remote sandbox provider return True (fail-closed).
+    """
+    if loopback:
+        return False
+    if target_kind is not None and str(target_kind).strip().lower() in _NON_SANDBOX_TARGET_KINDS:
+        return False
+    return _normalize_sandbox_provider_name(provider) not in _NON_METERED_SANDBOX_PROVIDERS
 
 
 def resolve_run_accounting(
@@ -27,13 +62,14 @@ def resolve_run_accounting(
     champion_score: float | None,
     llm_spend_total: float | None,
     compute_spend_total: float | None,
+    uses_sandbox: bool = False,
+    spend_unknown: bool = False,
 ) -> tuple[str, float | None]:
     """Resolve terminal run status and optional combined spend without coercing ``None`` to zero."""
-    combined_spend = (
-        round((llm_spend_total or 0.0) + (compute_spend_total or 0.0), 6)
-        if (llm_spend_total is not None or compute_spend_total is not None)
-        else None
-    )
+    if spend_unknown or llm_spend_total is None or (uses_sandbox and compute_spend_total is None):
+        combined_spend: float | None = None
+    else:
+        combined_spend = round(llm_spend_total + (compute_spend_total or 0.0), 6)
     if stop_reason == "baseline_failed":
         final_status = "failed"
     elif stop_reason == "cancelled":
@@ -51,9 +87,10 @@ def build_controller_provenance(
     decision_trace: tuple[dict[str, object], ...] | list[dict[str, object]],
     runtime_file: Path,
     schedule_file: Path,
+    ar_semantics_version: str | None = None,
 ) -> dict[str, Any]:
     """Build runtime attestation linking executed controller modules to SHA-256 digests."""
-    return {
+    doc: dict[str, Any] = {
         "scheduler_policy_name": getattr(scheduler, "policy_name", type(scheduler).__name__),
         "scheduler_api_version": getattr(scheduler, "api_version", "unknown"),
         "runtime_sha256": sha256_file(runtime_file) if runtime_file.is_file() else None,
@@ -61,6 +98,9 @@ def build_controller_provenance(
         "decision_count": len(decision_trace),
         "decisions": list(decision_trace),
     }
+    if ar_semantics_version is not None:
+        doc["ar_semantics_version"] = ar_semantics_version
+    return doc
 
 
 def build_checkpoint_snapshot(
@@ -79,8 +119,12 @@ def build_checkpoint_snapshot(
     attempt_counter: int,
     observed_verification_seconds: float,
     baseline_invalid: bool,
+    spend_unknown: bool = False,
+    sandbox_spend_unknown: bool = False,
 ) -> dict[str, Any]:
     """Build deterministic durable checkpoint state for restart recovery."""
+    sb_unknown = bool(sandbox_spend_unknown)
+    any_unknown = bool(spend_unknown) or sb_unknown
     return {
         "next_step": int(next_step),
         "seed_score": seed_score,
@@ -89,7 +133,9 @@ def build_checkpoint_snapshot(
         "champion_score": champion_score,
         "val_scores": dict(val_scores),
         "llm_spend_total": llm_spend_total,
-        "compute_spend_total": compute_spend_total,
+        "compute_spend_total": None if sb_unknown else compute_spend_total,
+        "spend_unknown": any_unknown,
+        "sandbox_spend_unknown": sb_unknown,
         "total_tokens": int(total_tokens),
         "metric_calls": int(metric_calls),
         "actors_done": int(actors_done),
@@ -140,6 +186,9 @@ def restore_checkpoint_state(
     seed_policy_id: str,
 ) -> tuple[Any, ...]:
     """Restore runtime counters and champion state from a durable checkpoint snapshot."""
+    sandbox_spend_unknown = bool(checkpoint_state.get("sandbox_spend_unknown", False))
+    spend_unknown = bool(checkpoint_state.get("spend_unknown", False)) or sandbox_spend_unknown
+    compute_spend_total = None if sandbox_spend_unknown else checkpoint_state.get("compute_spend_total")
     return (
         checkpoint_state.get("seed_score"),
         float(checkpoint_state.get("observed_verification_seconds", 0.0)),
@@ -150,11 +199,13 @@ def restore_checkpoint_state(
         checkpoint_state.get("champion_score"),
         {str(k): float(v) for k, v in (checkpoint_state.get("val_scores") or {}).items()},
         checkpoint_state.get("llm_spend_total"),
-        checkpoint_state.get("compute_spend_total"),
+        compute_spend_total,
         int(checkpoint_state.get("total_tokens", 0)),
         int(checkpoint_state.get("actors_done", 0)),
         int(checkpoint_state.get("metric_calls", 1)),
         max(1, int(checkpoint_state.get("next_step", 1))),
+        spend_unknown,
+        sandbox_spend_unknown,
     )
 
 
@@ -265,8 +316,46 @@ def build_autoresearch_summary_doc(
     log_path: Path,
     events_jsonl: Path,
     controller_provenance: Mapping[str, Any],
+    uses_sandbox: bool | None = None,
+    spend_state: str | None = None,
+    sandbox_usage: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble persisted ``summary.json`` document with controller revision provenance."""
+    sandbox_rows = [dict(row) for row in (sandbox_usage or ())]
+    sandbox_counts = [sandbox_usage_count(row) for row in sandbox_rows]
+    effective_uses_sandbox = (
+        uses_sandbox
+        if uses_sandbox is not None
+        else (
+            any(count is not None and count > 0 for count in sandbox_counts)
+            or sandbox_provider_uses_sandbox(
+                getattr(request, "sandbox_provider", None),
+                loopback=bool(getattr(request, "loopback", False)),
+                target_kind=getattr(request, "target_kind", None),
+            )
+        )
+    )
+    sandbox_row_unmeasured = any(
+        sandbox_usage_unmeasured(row, count)
+        for row, count in zip(sandbox_rows, sandbox_counts, strict=True)
+    )
+    sandbox_cost_unknown = sandbox_row_unmeasured or (
+        effective_uses_sandbox and compute_spend_total is None
+    )
+    explicit_unknown = spend_state in ("unavailable", "unknown")
+    spend_is_unknown = (
+        explicit_unknown
+        or sandbox_cost_unknown
+        or llm_spend_total is None
+        or combined_spend is None
+    )
+    effective_combined_spend = None if spend_is_unknown else combined_spend
+    if spend_is_unknown:
+        effective_spend_state = (
+            spend_state if spend_state in ("unavailable", "unknown") else "unavailable"
+        )
+    else:
+        effective_spend_state = spend_state if spend_state is not None else "final"
     return {
         "schema": schema,
         "run_id": run_id,
@@ -278,6 +367,7 @@ def build_autoresearch_summary_doc(
         "mode": request.mode,
         "topology": topology_name,
         "topology_spec": topo_prov.spec_id,
+        "ar_semantics_version": getattr(topo_prov, "ar_semantics_version", AR_SEMANTICS_V1),
         "topology_provenance": topo_prov.to_dict(),
         "suite": request.suite,
         "variant": request.variant or request.suite,
@@ -290,8 +380,9 @@ def build_autoresearch_summary_doc(
         "heldout_score": heldout_score,
         "seed_heldout_score": seed_heldout_score,
         "llm_spend_usd": llm_spend_total,
-        "sandbox_spend_usd": compute_spend_total,
-        "combined_spend_usd": combined_spend,
+        "sandbox_spend_usd": None if sandbox_cost_unknown else compute_spend_total,
+        "combined_spend_usd": effective_combined_spend,
+        "spend_state": effective_spend_state,
         "wall_seconds": round(total_wall, 3),
         "steps": steps_completed,
         "actors_planned": planned_agents,
@@ -301,7 +392,7 @@ def build_autoresearch_summary_doc(
         "in_doubt_count": in_doubt_count,
         "timed_out_count": timed_out_count,
         "model_usage": model_usage,
-        "sandbox_usage": [],
+        "sandbox_usage": sandbox_rows,
         "research_log_entries": len(rlog.entries()),
         "research_log_verified": rlog_verify.ok,
         "research_log_verification": rlog_verify.to_dict(),

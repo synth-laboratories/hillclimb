@@ -510,8 +510,27 @@ class ExecutionOverride:
                     "execution_override.controller_options.max_agents must be a positive integer",
                     code="invalid_field", field="execution_override.controller_options.max_agents",
                 )
+            from ..autoresearch.topologies.lane_diversity import parse_lane_diversity_config
+            from ..proposer_guidance import normalize_proposer_guidance
+
+            try:
+                parse_lane_diversity_config(self.controller_options)
+            except ValueError as exc:
+                raise RequestRefusalError(
+                    str(exc),
+                    code="invalid_field",
+                    field="execution_override.controller_options",
+                ) from exc
+            cleaned_opts = dict(self.controller_options)
+            if cleaned_opts.get("proposer_guidance") is not None:
+                pg_spec = normalize_proposer_guidance(
+                    cleaned_opts["proposer_guidance"],
+                    field="execution_override.controller_options.proposer_guidance",
+                )
+                assert pg_spec is not None
+                cleaned_opts["proposer_guidance"] = pg_spec.to_dict()
             object.__setattr__(
-                self, "controller_options", MappingProxyType(dict(self.controller_options))
+                self, "controller_options", MappingProxyType(cleaned_opts)
             )
 
 
@@ -531,6 +550,7 @@ class RunRequest:
     affordances: Optional[Affordances] = None
     communication: Optional[Communication] = None
     execution_override: Optional[ExecutionOverride] = None
+    proposer_guidance: Optional[object] = None
     # Explicit opt-in to experimental release algorithms (AR-SINGLE, AR-SWARM in 0.3.0).
     experimental: bool = False
     source_path: Optional[Path] = None
@@ -580,6 +600,23 @@ class RunRequest:
                 )
         elif self.affordances is not None and self.affordances.target is not None:
             object.__setattr__(self, "target", self.affordances.target)
+        from ..proposer_guidance import normalize_proposer_guidance, resolve_proposer_guidance_conflict
+
+        norm_pg = normalize_proposer_guidance(self.proposer_guidance, field="proposer_guidance")
+        object.__setattr__(self, "proposer_guidance", norm_pg)
+        ctrl_pg = (
+            self.execution_override.controller_options.get("proposer_guidance")
+            if self.execution_override is not None
+            and self.execution_override.controller_options is not None
+            else None
+        )
+        if norm_pg is not None and ctrl_pg is not None:
+            resolve_proposer_guidance_conflict(
+                norm_pg,
+                ctrl_pg,
+                top_field="proposer_guidance",
+                nested_field="execution_override.controller_options.proposer_guidance",
+            )
 
     @property
     def target_obj(self) -> object | None:

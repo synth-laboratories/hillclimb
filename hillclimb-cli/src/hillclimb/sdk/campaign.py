@@ -12,16 +12,16 @@ import os
 import logging
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from uuid import UUID
 
-import zstandard
-
-from ..client import Client, Command, Event, HillclimbError, Run, launch
+from ..client import Client, Command, DaemonNotRunning, Event, HillclimbError, LaunchRefusal, Run, launch
+from ..typed_errors import ErrorCode, live_execution_required
 from ..config_toml import (
     OptimizerConfig,
     compile_plan_to_daemon_campaign,
@@ -41,7 +41,11 @@ from ..request import (
     plan_run,
 )
 from ._common import _TERMINAL_STATUSES, _allocate_socket, _new_run_id
+from .heldout import HeldoutStatus
 from .receipt import RunReceipt
+
+if TYPE_CHECKING:
+    from ..tui_model import RunObservation
 
 __all__ = ["Campaign", "OptimizationResult", "start"]
 
@@ -86,6 +90,12 @@ class OptimizationResult:
     receipt: Optional[RunReceipt] = None
     # Harbor / Synth Containers image + evaluator digests (and pins) resolved at launch (SYN-6484).
     target_identity: Optional[dict[str, object]] = None
+    # Explicit post-search held-out verification outcome when a held-out split was evaluated.
+    heldout_status: Optional[HeldoutStatus] = None
+    heldout_error: Optional[dict[str, object]] = None
+    # Typed per-request GEPA proposer guidance (verbatim) and canonical SHA-256 digest.
+    proposer_guidance: Optional[dict[str, object]] = None
+    proposer_guidance_sha256: Optional[str] = None
 
 
 class Campaign:
@@ -120,10 +130,14 @@ class Campaign:
         socket_path: Optional[Path | str] = None,
         daemon: Optional[str] = None,
     ) -> Campaign:
+        """Attach to a live daemon or read a settled local autoresearch run."""
         uid = UUID(str(run_id)) if not isinstance(run_id, UUID) else run_id
         dir_path = Path(directory).expanduser().resolve() if directory is not None else None
         located = Run.locate(uid, dir_path)
-        sock = _allocate_socket(uid, Path(socket_path) if socket_path is not None else None, attach=True)
+        if socket_path is None and located.socket.is_socket():
+            sock = located.socket
+        else:
+            sock = _allocate_socket(uid, Path(socket_path) if socket_path is not None else None, attach=True)
         return cls(Run(uid, located.directory, sock), daemon=daemon)
 
     @classmethod
@@ -231,7 +245,7 @@ class Campaign:
             resolved_plan = None
         if request is not None:
             if request.execution_mode is not ExecutionMode.LIVE:
-                raise HillclimbError("Only live execution is supported for new SDK runs.")
+                raise live_execution_required("Only live execution is supported for new SDK runs.", HillclimbError)
             if experimental and not request.experimental:
                 request = replace(request, experimental=True)
             resolved_plan = plan_run(request)
@@ -241,7 +255,7 @@ class Campaign:
                 resolved_plan.algorithm, experimental=resolved_plan.request.experimental
             )
             if resolved_plan.execution_mode is not ExecutionMode.LIVE:
-                raise HillclimbError("Only live execution is supported for new SDK runs.")
+                raise live_execution_required("Only live execution is supported for new SDK runs.", HillclimbError)
             if (
                 resolved_plan.target is not None
                 and resolved_plan.target.kind is TargetKind.CALLBACK
@@ -258,8 +272,11 @@ class Campaign:
                 return cls._start_managed_plan(resolved_plan, run=run, daemon=daemon)
             payload = compile_plan_to_daemon_campaign(resolved_plan, run_id=uid)
         elif isinstance(config, Mapping):
+            from ..proposer_guidance import normalize_campaign_proposer_guidance
+
             payload = dict(config)
             require_live_campaign(payload)
+            normalize_campaign_proposer_guidance(payload)
             payload["run_id"] = str(uid)
             if experimental:
                 payload["experimental"] = True
@@ -357,6 +374,67 @@ class Campaign:
     def _client(self, *, timeout: float = 10.0) -> Client:
         return Client(self.run, timeout=timeout)
 
+    def _settled_snapshot(self) -> RunObservation | None:
+        from ..tui_sources import LocalSnapshotRunSource, SnapshotRunMismatch
+
+        try:
+            observation = LocalSnapshotRunSource(
+                self.run.directory, expected_run_id=self.run.run_id,
+            ).observe()
+        except SnapshotRunMismatch as error:
+            raise LaunchRefusal(ErrorCode.INVALID_REQUEST, str(error), 2) from error
+        except (OSError, ValueError):
+            return None
+        summary = observation.summary
+        if not summary.state.is_terminal:
+            return None
+        return observation
+
+    def _snapshot_status(self, observation: RunObservation) -> dict[str, object]:
+        from ..proposer_guidance import (
+            attach_proposer_guidance_fields,
+            read_run_dir_proposer_guidance,
+        )
+
+        status: dict[str, object] = {
+            **observation.raw_status,
+            "status": observation.summary.state.value,
+            "event_seq": max(observation.event_seq, max((event.seq for event in observation.events), default=0)),
+            "best_score": observation.summary.best_score,
+            "seed_score": observation.seed_score,
+            "source": "local_snapshot",
+        }
+        plan_doc = self.plan.to_dict() if self.plan is not None else None
+        return attach_proposer_guidance_fields(
+            status,
+            sources=[plan_doc, read_run_dir_proposer_guidance(self.run.directory)],
+        )
+
+    def _snapshot_events(self, after_seq: int) -> Iterator[Event]:
+        try:
+            path = self.run.directory / "events.jsonl"
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            stream = os.fdopen(os.open(path, flags), "r", encoding="utf-8")
+        except OSError as error:
+            raise LaunchRefusal(
+                ErrorCode.OPERATION_UNAVAILABLE, "This settled run has no durable event log.", 2,
+            ) from error
+        with stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise LaunchRefusal(ErrorCode.OPERATION_UNAVAILABLE, "Event log must be a regular file.", 2)
+            for line in stream:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError as error:
+                    raise LaunchRefusal(ErrorCode.INVALID_REQUEST, "Durable event log could not be parsed.", 2) from error
+                if not isinstance(row, dict) or row.get("run_id") != str(self.run.run_id):
+                    raise LaunchRefusal(ErrorCode.INVALID_REQUEST, "Event belongs to a different campaign.", 2)
+                seq = row.get("seq")
+                if type(seq) is int and seq > after_seq:
+                    yield Event(seq, row)
+
     def receipt(self) -> Optional[RunReceipt]:
         with self._managed_lock:
             return self._managed_receipt
@@ -365,15 +443,27 @@ class Campaign:
         with self._managed_lock:
             if self._managed_status is not None:
                 return dict(self._managed_status)
-        with self._client() as client:
-            return dict(client.status())
+        try:
+            with self._client() as client:
+                return dict(client.status())
+        except DaemonNotRunning:
+            snapshot = self._settled_snapshot()
+            if snapshot is None:
+                raise
+            return self._snapshot_status(snapshot)
 
     def visuals(self) -> dict[str, object]:
         with self._managed_lock:
             if self._managed_status is not None:
                 return {"algo": {"generation": self._managed_receipt.steps if self._managed_receipt else 0}}
-        with self._client() as client:
-            return dict(client.visuals())
+        try:
+            with self._client() as client:
+                return dict(client.visuals())
+        except DaemonNotRunning:
+            snapshot = self._settled_snapshot()
+            if snapshot is None:
+                raise
+            return dict(snapshot.raw_visuals)
 
     def events(self, *, after_seq: int = 0) -> Iterator[Event]:
         with self._managed_lock:
@@ -385,8 +475,13 @@ class Campaign:
                 ]
                 yield from snap
                 return
-        with self._client(timeout=30.0) as client:
-            yield from client.events(after_seq=after_seq)
+        try:
+            with self._client(timeout=30.0) as client:
+                yield from client.events(after_seq=after_seq)
+        except DaemonNotRunning:
+            if self._settled_snapshot() is None:
+                raise
+            yield from self._snapshot_events(after_seq)
 
     def pause(
         self,
@@ -523,6 +618,16 @@ class Campaign:
         return Campaign(Run(child_id, dest, child_socket), daemon=self._daemon)
 
     def resume_daemon(self, *, tick_millis: int = 5) -> dict[str, object]:
+        with self._client() as client:
+            try:
+                client.status()
+            except DaemonNotRunning as error:
+                if self._settled_snapshot() is not None:
+                    raise LaunchRefusal(
+                        ErrorCode.RUN_ALREADY_FINISHED, "Settled autoresearch can only be read.", 2,
+                    ) from error
+            except HillclimbError:
+                pass
         launch(self.run, daemon=self._daemon, mode="resume", tick_millis=tick_millis)
         status = self.status()
         if status.get("status") == "paused":
@@ -568,7 +673,16 @@ class Campaign:
 
         with self._client(timeout=10.0) as client:
             while time.monotonic() < deadline:
-                status = dict(client.status())
+                try:
+                    status = dict(client.status())
+                except DaemonNotRunning:
+                    snapshot = self._settled_snapshot()
+                    if snapshot is None:
+                        raise
+                    if on_event is not None:
+                        for event in self._snapshot_events(after_seq):
+                            on_event(event)
+                    return self._snapshot_status(snapshot)
                 last_status = status
                 if on_event is not None and int(status.get("event_seq", 0)) > after_seq:
                     for row in self.ledger_rows(
@@ -610,8 +724,13 @@ class Campaign:
         blob = self.run.directory / "cas" / "sha256" / digest[:2] / f"{digest}.zst"
         if not blob.is_file():
             raise HillclimbError(f"policy artifact missing from CAS: {blob}")
-        with blob.open("rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as reader:
-            data = reader.read(1024 * 1024)
+        import zstandard
+
+        try:
+            with blob.open("rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as reader:
+                data = reader.read(1024 * 1024)
+        except zstandard.ZstdError as error:
+            raise HillclimbError(f"failed to decompress CAS policy {policy_id}: {error}") from error
         if hashlib.sha256(data).hexdigest() != digest:
             raise HillclimbError(f"CAS policy digest mismatch for {policy_id}")
         decoded = json.loads(data.decode("utf-8"))

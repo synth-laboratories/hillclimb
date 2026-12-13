@@ -210,8 +210,10 @@ def _render_compact_startup_brief(
     raw = brief.encode("utf-8")
     if len(raw) <= MAX_STARTUP_BRIEF_BYTES:
         return brief
-    trimmed = raw[: MAX_STARTUP_BRIEF_BYTES - 32].decode("utf-8", errors="ignore").rsplit("\n", 1)[0]
-    return trimmed + "\n- See `swarm://skills/catalog`.\n"
+    suffix = "\n- See `swarm://skills/catalog`.\n"
+    budget = max(0, MAX_STARTUP_BRIEF_BYTES - len(suffix.encode("utf-8")))
+    trimmed = raw[:budget].decode("utf-8", errors="ignore").rsplit("\n", 1)[0]
+    return trimmed + suffix
 
 
 def build_slot_context_bundle(
@@ -301,7 +303,11 @@ def build_slot_context_bundle(
     primary_metric = str(plan.objectives.primary or "reward")
     direction = "maximize"
     if plan.objectives.metrics:
-        direction = plan.objectives.metrics[0].direction.value
+        matched = next(
+            (m for m in plan.objectives.metrics if m.sensor_id == primary_metric),
+            plan.objectives.metrics[0],
+        )
+        direction = matched.direction.value
 
     brief = _render_compact_startup_brief(
         slot=slot,
@@ -349,9 +355,13 @@ def build_slot_context_bundle(
 _INDEX_DEEP_MIN_CHARGE_USD_MICROS = 250_000
 
 
-def _attenuate_index_deep_cap(plan_cap_micros: int, slot_cost_micros: int) -> int:
-    """Narrow the plan's Deep cap to the slot budget (`slot_scope ⊆ plan`); 0 = Deep off."""
-    if plan_cap_micros <= 0:
+def _attenuate_index_deep_cap(plan_cap_micros: int, slot_cost_micros: Optional[int]) -> int:
+    """Narrow the plan's Deep cap to the slot budget (`slot_scope ⊆ plan`).
+
+    ``plan_cap_micros <= 0`` disables Deep. ``slot_cost_micros == 0`` imposes no additional
+    per-slot cap (keeps the plan cap), whereas ``None`` or a negative budget disables Deep.
+    """
+    if plan_cap_micros <= 0 or slot_cost_micros is None or slot_cost_micros < 0:
         return 0
     cap = min(plan_cap_micros, slot_cost_micros) if slot_cost_micros > 0 else plan_cap_micros
     return cap if cap >= _INDEX_DEEP_MIN_CHARGE_USD_MICROS else 0

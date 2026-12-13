@@ -22,8 +22,9 @@ from rich.progress_bar import ProgressBar
 from rich.table import Table
 from rich.text import Text
 
-from ..client import Client, Command, HillclimbError, Json, Run
-from ..logs import TERMINAL_STATUSES, ExitCode, exit_code_for_status, open_run_client, stream_logs
+from ..client import Client, Command, DaemonNotRunning, HillclimbError, Json, Run
+from ..logs import TERMINAL_STATUSES, ExitCode, exit_code_for_status, format_event_line, open_run_client, stream_logs
+from ..settled_run import read_settled_events, read_settled_snapshot
 
 TERMINAL = TERMINAL_STATUSES
 VISUAL_INTERVAL = 1.0
@@ -245,41 +246,62 @@ def _headless(
         return Client(run)
 
     if plain_mode and not json_mode:
-        with _open() as client:
-            return stream_logs(client, follow=True, json_mode=False, after_seq=after_seq)
+        try:
+            with _open() as client:
+                return stream_logs(client, follow=True, json_mode=False, after_seq=after_seq)
+        except DaemonNotRunning:
+            if url is not None or run is None:
+                raise
+            snapshot = read_settled_snapshot(run.directory, run.run_id)
+            if snapshot is None:
+                raise
+            for event in read_settled_events(run.directory, run.run_id, after_seq=after_seq):
+                print(format_event_line(event.envelope), flush=True)
+            return snapshot.status
 
     cursor = after_seq
     emit_json = json_mode or not sys.stdout.isatty()
-    with (
-        _open() as client,
-        tqdm(unit="rollout", disable=emit_json or plain_mode or not sys.stdout.isatty()) as progress,
-    ):
-        status = client.status()
-        for event in client.event_frames(after_seq=after_seq):
-            if event is not None:
-                cursor = event.seq
-                if emit_json:
-                    _result(event.envelope)
-            if event is None or event.envelope.get("kind") in {
-                "settled",
-                "cache_hit",
-                "completed",
-                "command",
-                "in_doubt",
-                "reservation_breached",
-                "budget_refused",
-            }:
-                status = client.status()
-                progress.update(max(0, status["rollouts_completed"] - progress.n))
-                progress.set_postfix_str(status["status"], refresh=False)
-            if "daemon_error" in status:
-                raise HillclimbError(status["daemon_error"])
-            if (
-                status["status"] in TERMINAL
-                or exit_code_for_status(status) == int(ExitCode.CAP_REACHED)
-            ) and cursor >= status["event_seq"]:
-                return status
-        return status
+    try:
+        with (
+            _open() as client,
+            tqdm(unit="rollout", disable=emit_json or plain_mode or not sys.stdout.isatty()) as progress,
+        ):
+            status = client.status()
+            for event in client.event_frames(after_seq=after_seq):
+                if event is not None:
+                    cursor = event.seq
+                    if emit_json:
+                        _result(event.envelope)
+                if event is None or event.envelope.get("kind") in {
+                    "settled",
+                    "cache_hit",
+                    "completed",
+                    "command",
+                    "in_doubt",
+                    "reservation_breached",
+                    "budget_refused",
+                }:
+                    status = client.status()
+                    progress.update(max(0, status["rollouts_completed"] - progress.n))
+                    progress.set_postfix_str(status["status"], refresh=False)
+                if "daemon_error" in status:
+                    raise HillclimbError(status["daemon_error"])
+                if (
+                    status["status"] in TERMINAL
+                    or exit_code_for_status(status) == int(ExitCode.CAP_REACHED)
+                ) and cursor >= status["event_seq"]:
+                    return status
+            return status
+    except DaemonNotRunning:
+        if url is not None or run is None:
+            raise
+        snapshot = read_settled_snapshot(run.directory, run.run_id)
+        if snapshot is None:
+            raise
+        for event in read_settled_events(run.directory, run.run_id, after_seq=after_seq):
+            if emit_json:
+                _result(event.envelope)
+        return snapshot.status
 
 
 def _attach(
