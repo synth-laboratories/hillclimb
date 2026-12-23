@@ -1,6 +1,6 @@
 """Native release inventory, per-algorithm release status, and the AR promotion gate.
 
-The 0.3.0 and 0.3.1 profiles ship GEPA as supported and AR-single/AR-swarm as opt-in
+The 0.3.x profiles ship GEPA as supported and AR-single/AR-swarm as opt-in
 experimental modes backed by Temper Swarms (owner decision, 2026-12-07). The
 two-workload held-out gate below is the bar for promoting AR-SWARM to
 supported status; an experimental release does not require it.
@@ -33,7 +33,7 @@ __all__ = [
 AR_GATE_FILENAME = "ar-swarm-qualification.json"
 SUPPORTED = "supported"
 EXPERIMENTAL = "experimental"
-_TEMPER_RELEASES = ("0.3.0", "0.3.1")
+_TEMPER_RELEASES = ("0.3.0", "0.3.1", "0.3.2")
 _TEMPER_STATUS = {
     "gepa": SUPPORTED,
     "autoresearch": EXPERIMENTAL,

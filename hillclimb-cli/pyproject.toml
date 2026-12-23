@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "synth-hillclimb"
-version = "0.3.1"
+version = "0.3.2"
 description = "Rust-first prompt, context, skill, and agent harness optimization engine CLI and SDK"
 readme = {content-type = "text/markdown", text = """
 # Hillclimb
@@ -12,9 +12,9 @@ readme = {content-type = "text/markdown", text = """
 Hillclimb provides a Python CLI and SDK for optimizing policies with GEPA.
 GEPA is the supported optimizer and the default. AR-single and AR-swarm are
 experimental: pass `--experimental` (or `experimental = true` in the request)
-to opt in. There is no efficacy claim for AR in 0.3.1.
+to opt in. There is no efficacy claim for AR in 0.3.2.
 
-Install with `uv tool install 'synth-hillclimb[all]==0.3.1'`. The platform
+Install with `uv tool install 'synth-hillclimb[all]==0.3.2'`. The platform
 wheels bundle the native campaign daemon. The `all` extra adds the MCP server,
 the TUI, and the local callback server. Inspect the installed algorithms with
 `hillclimb algorithms --json`.

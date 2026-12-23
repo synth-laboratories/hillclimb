@@ -3,7 +3,7 @@
 > This page describes the development checkout. Release wheels ship GEPA as
 > supported plus AR-single and AR-swarm as experimental, opt-in modes
 > (`--experimental`). Other algorithms are refused with `algorithm_not_shipped`.
-> Install the release with `uv tool install 'synth-hillclimb[all]==0.3.1'`.
+> Install the release with `uv tool install 'synth-hillclimb[all]==0.3.2'`.
 > `[all]` includes the `project` extra (`synth-glyph`) that AR projects need;
 > `synth-hillclimb[project]` installs that extra alone.
 

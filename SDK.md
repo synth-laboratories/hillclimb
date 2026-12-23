@@ -261,9 +261,9 @@ key and reconnect with the new receipt.
 
 ## 3. One-Call Convenience Wrapper & Compatibility Adapters
 
-For quick scripts, `hc.optimize(seed=..., evaluate=..., train=..., val=..., cost_usd_max="1.00", posture="balanced")` compiles into a `RunRequest` under the hood and uses live execution. For deterministic local tests, pass Python evaluation and proposer callbacks; Hillclimb serves the callbacks locally and runs the real optimizer through the daemon. Zero-import DSPy and `gepa-ai` adapters remain available under `hillclimb.compat.dspy` and `hillclimb.compat.gepa_ai`. (The `gepa-ai` adapter runs native GEPA; `gepa-ai` as a Hillclimb algorithm is not shipped in 0.3.1.)
+For quick scripts, `hc.optimize(seed=..., evaluate=..., train=..., val=..., cost_usd_max="1.00", posture="balanced")` compiles into a `RunRequest` under the hood and uses live execution. For deterministic local tests, pass Python evaluation and proposer callbacks; Hillclimb serves the callbacks locally and runs the real optimizer through the daemon. Zero-import DSPy and `gepa-ai` adapters remain available under `hillclimb.compat.dspy` and `hillclimb.compat.gepa_ai`. (The `gepa-ai` adapter runs native GEPA; `gepa-ai` as a Hillclimb algorithm is not shipped in 0.3.2.)
 
-## 4. Release status, experimental opt-in and providers (0.3.1)
+## 4. Release status, experimental opt-in and providers (0.3.2)
 
 GEPA is the supported default. AR-single (`autoresearch`) and AR-swarm
 (`autoresearch-swarms`) are experimental. They run on the pinned Temper machine,
@@ -324,7 +324,7 @@ from producer commit `de9c671798cc8209ff98f454d33ce22ea5a8c5b8`.
 
 Responses from `synth-containers serve` 0.5.0 (wheel `cedd1574…`, tested on
 December 7, 2026) omit `success_status` and `trace_correlation_id` and are
-refused. GEPA against `synth-containers serve` 0.5.0 is not supported in 0.3.1;
+refused. GEPA against `synth-containers serve` 0.5.0 is not supported in 0.3.2;
 the fix belongs in Synth Containers. The qualified container target for GEPA is
 the `hillclimb init container` starter, which speaks `next_rollout_update.v1`.
 Admission refuses targets without that capability with
