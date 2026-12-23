@@ -2,9 +2,9 @@
 
 The `hillclimb` CLI (`synth-hillclimb`) exposes the operator surface over `RunRequest` v2 (`synth.run.request.v2`), Synth Cloud auth (`login`/`whoami`), `hillclimb-daemon`, `hillclimb.autoresearch`, local `synth-v1` HTTP (`hillclimb serve`), and dual-profile MCP (`hillclimb mcp`).
 
-> **Install:** `uv tool install 'synth-hillclimb[all]==0.3.1'`. Do **not** run `pip install hillclimb`: that is an unrelated third-party PyPI package. A source checkout (`./hillclimb` or `uv pip install -e "./hillclimb-cli[all]"`) runs the development profile, which is not the release surface: it lists unshipped algorithms and does not enforce the experimental opt-in.
+> **Install:** `uv tool install 'synth-hillclimb[all]==0.3.2'`. Do **not** run `pip install hillclimb`: that is an unrelated third-party PyPI package. A source checkout (`./hillclimb` or `uv pip install -e "./hillclimb-cli[all]"`) runs the development profile, which is not the release surface: it lists unshipped algorithms and does not enforce the experimental opt-in.
 
-> **0.3.1 algorithms:** GEPA is supported and the default. AR-single (`autoresearch`) and AR-swarm (`autoresearch-swarms`) are experimental and need `--experimental`; without it `run` fails with `experimental_opt_in_required`. They run on the pinned Temper machine, and there is no efficacy or uplift claim. AR wave topologies are refused with `topology_not_temper_backed`. Other algorithms are refused with `algorithm_not_shipped`. Routes must use an approved provider (ChatGPT via the Codex subscription, Synth, Gemini, Morph, Reflection); others are refused with `provider_not_approved`.
+> **0.3.2 algorithms:** GEPA is supported and the default. AR-single (`autoresearch`) and AR-swarm (`autoresearch-swarms`) are experimental and need `--experimental`; without it `run` fails with `experimental_opt_in_required`. They run on the pinned Temper machine, and there is no efficacy or uplift claim. AR wave topologies are refused with `topology_not_temper_backed`. Other algorithms are refused with `algorithm_not_shipped`. Routes must use an approved provider (ChatGPT via the Codex subscription, Synth, Gemini, Morph, Reflection); others are refused with `provider_not_approved`.
 
 ---
 

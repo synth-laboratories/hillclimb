@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 (2026-12-22)
+
+- Security: the native programs now bundle SQLite 3.54.1, QuickJS from `rquickjs`
+  0.15.0 and `serde_json` 1.0.157. These fix published advisories in the versions
+  that 0.3.1 bundled.
+- The native programs no longer record the directory layout of the build host.
+- Request files, run records, commands and the SDK are unchanged from 0.3.1.
+
 ## 0.3.1 (2026-12-13)
 
 - **Breaking (SDK):** Invalid `max_agents` values (`<= 0` or non-integer) now

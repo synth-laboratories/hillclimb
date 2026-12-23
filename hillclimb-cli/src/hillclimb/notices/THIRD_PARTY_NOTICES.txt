@@ -5,10 +5,8 @@ This distribution bundles the native `hillclimb-daemon` binary compiled from
 Rust workspace crates and the following third-party Rust dependencies resolved
 in Cargo.lock. Each component retains its own copyright and license terms.
 
-Total third-party crate versions: 210
+Total third-party crate versions: 208
 
-- ahash 0.8.12 | License: MIT OR Apache-2.0 | https://github.com/tkaitchuck/ahash
-  Authors: Tom Kaitchuck <Tom.Kaitchuck@gmail.com>
 - allocator-api2 0.2.21 | License: MIT OR Apache-2.0 | https://github.com/zakarumych/allocator-api2
   Authors: Zakarum <zaq.dev@icloud.com>
 - anstream 1.0.0 | License: MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git
@@ -87,13 +85,8 @@ Total third-party crate versions: 210
   Authors: The Rand Project Developers
 - getrandom 0.4.3 | License: MIT OR Apache-2.0 | https://github.com/rust-random/getrandom
   Authors: The Rand Project Developers
-- hashbrown 0.14.5 | License: MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown
-  Authors: Amanieu d'Antras <amanieu@gmail.com>
-- hashbrown 0.16.1 | License: MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown
-  Authors: Amanieu d'Antras <amanieu@gmail.com>
 - hashbrown 0.17.1 | License: MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown
-- hashlink 0.9.1 | License: MIT OR Apache-2.0 | https://github.com/kyren/hashlink
-  Authors: kyren <kerriganw@gmail.com>
+- hashlink 0.12.3 | License: MIT OR Apache-2.0 | https://github.com/djc/hashlink
 - heck 0.5.0 | License: MIT OR Apache-2.0 | https://github.com/withoutboats/heck
 - http 1.5.0 | License: MIT OR Apache-2.0 | https://github.com/hyperium/http
   Authors: Alex Crichton <alex@alexcrichton.com>, Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
@@ -139,7 +132,7 @@ Total third-party crate versions: 210
 - js-sys 0.3.104 | License: MIT OR Apache-2.0 | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys
   Authors: The wasm-bindgen Developers
 - libc 0.2.191 | License: MIT OR Apache-2.0 | https://github.com/rust-lang/libc
-- libsqlite3-sys 0.30.1 | License: MIT | https://github.com/rusqlite/rusqlite
+- libsqlite3-sys 0.39.1 | License: MIT | https://github.com/rusqlite/rusqlite
   Authors: The rusqlite developers
 - linux-raw-sys 0.12.1 | License: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/sunfishcode/linux-raw-sys
   Authors: Dan Gohman <dev@sunfishcode.online>
@@ -181,16 +174,19 @@ Total third-party crate versions: 210
   Authors: The Rand Project Developers
 - rand_pcg 0.10.3 | License: MIT OR Apache-2.0 | https://github.com/rust-random/rngs
   Authors: The Rand Project Developers
+- relative-path 2.1.0 | License: MIT OR Apache-2.0 | https://github.com/udoprog/relative-path
+  Authors: John-John Tedro <udoprog@tedro.se>
 - reqwest 0.12.28 | License: MIT OR Apache-2.0 | https://github.com/seanmonstar/reqwest
   Authors: Sean McArthur <sean@seanmonstar.com>
 - ring 0.17.14 | License: Apache-2.0 AND ISC | https://github.com/briansmith/ring
-- rquickjs 0.11.0 | License: MIT | https://github.com/DelSkayn/rquickjs.git
+- rquickjs 0.15.0 | License: MIT | https://github.com/DelSkayn/rquickjs.git
   Authors: Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
-- rquickjs-core 0.11.0 | License: MIT | https://github.com/DelSkayn/rquickjs.git
+- rquickjs-core 0.15.0 | License: MIT | https://github.com/DelSkayn/rquickjs.git
   Authors: Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
-- rquickjs-sys 0.11.0 | License: MIT | https://github.com/DelSkayn/rquickjs.git
+- rquickjs-sys 0.15.0 | License: MIT | https://github.com/DelSkayn/rquickjs.git
   Authors: Mees Delzenne <mees.delzenne@gmail.com>
-- rusqlite 0.32.1 | License: MIT | https://github.com/rusqlite/rusqlite
+- rsqlite-vfs 0.2.0 | License: MIT | https://github.com/Spxg/sqlite-wasm-rs
+- rusqlite 0.41.1 | License: MIT | https://github.com/rusqlite/rusqlite
   Authors: The rusqlite developers
 - rustc-hash 2.1.3 | License: Apache-2.0 OR MIT | https://github.com/rust-lang/rustc-hash
   Authors: The Rust Project Developers
@@ -209,7 +205,7 @@ Total third-party crate versions: 210
   Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 - serde_derive 1.0.229 | License: MIT OR Apache-2.0 | https://github.com/serde-rs/serde
   Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
-- serde_json 1.0.154 | License: MIT OR Apache-2.0 | https://github.com/serde-rs/json
+- serde_json 1.0.157 | License: MIT OR Apache-2.0 | https://github.com/serde-rs/json
 - serde_path_to_error 0.1.20 | License: MIT OR Apache-2.0 | https://github.com/dtolnay/path-to-error
   Authors: David Tolnay <dtolnay@gmail.com>
 - serde_spanned 0.6.9 | License: MIT OR Apache-2.0 | https://github.com/toml-rs/toml
@@ -227,6 +223,8 @@ Total third-party crate versions: 210
   Authors: The Servo Project Developers
 - socket2 0.6.5 | License: MIT OR Apache-2.0 | https://github.com/rust-lang/socket2
   Authors: Alex Crichton <alex@alexcrichton.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>
+- sqlite-wasm-rs 0.6.3 | License: MIT | https://github.com/Spxg/sqlite-wasm-rs
+  Authors: Spxg <noz@live.com>
 - stable_deref_trait 1.2.1 | License: MIT OR Apache-2.0 | https://github.com/storyyeller/stable_deref_trait
   Authors: Robert Grosse <n210241048576@gmail.com>
 - strsim 0.11.1 | License: MIT | https://github.com/rapidfuzz/strsim-rs
@@ -351,8 +349,6 @@ Total third-party crate versions: 210
   Authors: Manish Goregaokar <manishsmail@gmail.com>
 - yoke-derive 0.8.4 | License: Unicode-3.0 | https://github.com/unicode-org/icu4x
   Authors: Manish Goregaokar <manishsmail@gmail.com>
-- zerocopy 0.8.63 | License: BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
-- zerocopy-derive 0.8.63 | License: BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
 - zerofrom 0.1.8 | License: Unicode-3.0 | https://github.com/unicode-org/icu4x
   Authors: The ICU4X Project Developers
 - zerofrom-derive 0.1.8 | License: Unicode-3.0 | https://github.com/unicode-org/icu4x

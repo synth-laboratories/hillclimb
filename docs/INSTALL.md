@@ -5,7 +5,7 @@ Hillclimb uses Python 3.11 or later. Release wheels include the native daemon fo
 ## CLI
 
 ```sh
-uv tool install --no-build 'synth-hillclimb==0.3.1'
+uv tool install --no-build 'synth-hillclimb==0.3.2'
 hillclimb --version
 hillclimb algorithms --json
 ```
@@ -13,14 +13,14 @@ hillclimb algorithms --json
 For the MCP server, TUI, callback server, and project integrations, install the `all` extra.
 
 ```sh
-uv tool install --no-build 'synth-hillclimb[all]==0.3.1'
+uv tool install --no-build 'synth-hillclimb[all]==0.3.2'
 hillclimb mcp --help
 ```
 
 ## Python SDK
 
 ```sh
-uv add 'synth-hillclimb==0.3.1'
+uv add 'synth-hillclimb==0.3.2'
 ```
 
 Use `import hillclimb` in your Python project. Follow the [SDK guide](../SDK.md) to configure and launch a run.

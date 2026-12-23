@@ -1,8 +1,6 @@
 """Typed run-scoped Objective Declaration data model.
 
-Pure data contracts with zero I/O, aligned with Sublinear's ObjectiveDefinition
-and Synth Swarms' PublicObjective / Preference schemas (without requiring a
-planner/worker role split):
+Pure data contracts with zero I/O. No planner/worker role split is required:
 - Strict StrEnum vocabularies with fail-closed validation.
 - Missing measurements stay None (missing_measurement_is_never_zero).
 - Anti-weakening revision checks: once declared, metric identity is fixed,

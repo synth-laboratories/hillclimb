@@ -5,7 +5,7 @@ Hillclimb optimizes prompts, context, skills, and agent harnesses. It provides a
 ## Install
 
 ```sh
-uv tool install --no-build 'synth-hillclimb[all]==0.3.1'
+uv tool install --no-build 'synth-hillclimb[all]==0.3.2'
 hillclimb --version
 hillclimb algorithms --json
 ```

@@ -70,7 +70,7 @@ def served_tool_definitions() -> list[dict[str, object]]:
 
 
 # Fallback when the package metadata is absent (a source checkout without an install).
-_SOURCE_VERSION = "0.3.1"
+_SOURCE_VERSION = "0.3.2"
 
 
 def package_version() -> str:
